@@ -1,0 +1,2507 @@
+-- F1M Race System / F.C.V (cargador con diagnostico de errores)
+local function F1M_ShowError(msg)
+    msg = tostring(msg)
+    pcall(function() warn("[F1M] ERROR: " .. msg) end)
+    pcall(function()
+        local Players = game:GetService("Players")
+        local parent
+        pcall(function() parent = (gethui and gethui()) or nil end)
+        if not parent then
+            local lp = Players.LocalPlayer
+            while not lp do task.wait(0.1); lp = Players.LocalPlayer end
+            parent = lp:WaitForChild("PlayerGui", 10)
+        end
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "F1MLoaderError"
+        gui.ResetOnSpawn = false
+        gui.Parent = parent
+        local box = Instance.new("TextLabel")
+        box.Size = UDim2.new(0.9, 0, 0, 160)
+        box.Position = UDim2.new(0.05, 0, 0.05, 0)
+        box.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
+        box.TextColor3 = Color3.fromRGB(255, 255, 255)
+        box.TextWrapped = true
+        box.TextSize = 14
+        box.Font = Enum.Font.Code
+        box.Text = "F1M NO PUDO CARGAR:\n" .. msg
+        box.Parent = gui
+    end)
+end
+
+local F1M_SOURCE = [=====[
+-- ============================================================
+--         F1M RACE SYSTEM - Brookhaven Script  v3
+--         Compatible con loadstring (LocalScript o Script)
+-- ============================================================
+
+-- ============================================================
+-- COMPATIBILIDAD LOADSTRING
+-- Cuando se ejecuta via loadstring desde un Script/Executor,
+-- LocalPlayer puede ser nil. Esperamos a que exista.
+-- ============================================================
+print("[F1M] Script iniciado - paso 1: arrancando")
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+-- Esperar LocalPlayer (necesario para loadstring desde executor)
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    Players.PlayerAdded:Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+if not LocalPlayer then
+    -- Ultimo intento
+    repeat task.wait(0.1) until Players.LocalPlayer
+    LocalPlayer = Players.LocalPlayer
+end
+
+-- Esperar PlayerGui sin bloquear indefinidamente
+local PlayerGui
+local tries = 0
+repeat
+    task.wait(0.1)
+    tries = tries + 1
+    PlayerGui = LocalPlayer:FindFirstChild("PlayerGui")
+until PlayerGui or tries > 50
+if not PlayerGui then
+    PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+if not PlayerGui then
+    warn("[F1M] No se pudo obtener PlayerGui")
+    return
+end
+print("[F1M] Script iniciado - paso 2: PlayerGui obtenido, construyendo interfaz")
+
+local Camera = workspace.CurrentCamera
+
+-- ============================================================
+-- REGISTRO DE USO (Discord)
+-- Cada vez que el script se ejecuta, se manda un aviso a un canal
+-- de Discord con el usuario de Roblox, el executor usado y la hora.
+-- Se dispara una sola vez, sin depender de que el resto de la UI
+-- cargue bien.
+-- ============================================================
+-- Por seguridad NO se escribe aqui. Un webhook dentro del script lo puede ver y abusar cualquiera.
+-- Si quieres registro de uso, usa un servidor intermedio propio (relay) y pon su URL aqui.
+local USAGE_LOG_WEBHOOK = ""
+
+task.spawn(function()
+    if USAGE_LOG_WEBHOOK == "" then return end
+    local execName = "Desconocido"
+    local ok, name, version = pcall(function()
+        if identifyexecutor then
+            return identifyexecutor()
+        end
+        return nil
+    end)
+    if ok and name then
+        execName = tostring(name)
+        if version then
+            execName = execName .. " " .. tostring(version)
+        end
+    end
+
+    local username    = LocalPlayer.Name
+    local displayName = LocalPlayer.DisplayName or username
+    local userId       = LocalPlayer.UserId
+    local nowIso        = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local nowReadable   = os.date("!%Y-%m-%d %H:%M:%S UTC")
+
+    local function esc(s)
+        return tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"')
+    end
+
+    local payload = '{'
+        .. '"username":"F.C.V - Registro de uso",'
+        .. '"embeds":[{'
+        .. '"title":"Registro de uso",'
+        .. '"color":16753920,'
+        .. '"fields":['
+        .. '{"name":"Usuario","value":"' .. esc(displayName) .. ' (@' .. esc(username) .. ')","inline":true},'
+        .. '{"name":"UserId","value":"' .. esc(userId) .. '","inline":true},'
+        .. '{"name":"Executor","value":"' .. esc(execName) .. '","inline":true},'
+        .. '{"name":"Hora","value":"' .. esc(nowReadable) .. '","inline":false}'
+        .. '],'
+        .. '"timestamp":"' .. nowIso .. '"'
+        .. '}]}'
+
+    pcall(function()
+        request({
+            Url     = USAGE_LOG_WEBHOOK,
+            Method  = "POST",
+            Headers = {["Content-Type"] = "application/json"},
+            Body    = payload
+        })
+    end)
+end)
+
+-- ============================================================
+-- VARIABLES GLOBALES
+-- ============================================================
+local metaBox     = nil
+local qualyBox    = nil
+local fastLapBox  = nil
+local sectorBoxCyan   = nil
+local sectorBoxYellow = nil
+local sectorBoxRed    = nil
+
+local selectedObject = nil
+local raceActive     = false
+local totalLaps      = 0
+
+local playerLaps          = {}
+local playerLapTimes      = {}
+local playerInTiming      = {}
+local playerStatus        = {}
+local playerVehicleSpeeds = {}
+local playerFLState       = {}   -- "outside" | "inside"
+
+-- Momento exacto (tick()) en que cada jugador alcanzo su numero de
+-- vueltas actual. Se usa para desempatar la barra de posiciones de
+-- forma determinista cuando dos pilotos van igualados: gana quien
+-- cruzo esa vuelta primero. Esto reemplaza el desempate anterior que
+-- dependia de que table.sort fuera estable (no lo es en Lua).
+local playerLapTimestamp = {}
+
+-- Anti-doble-vuelta: si alguien vuelve a pasar por la meta en menos
+-- de 10 segundos de su ultimo paso valido, no se cuenta como vuelta
+-- nueva (evita el falso P1 al cruzar la meta 2 veces por error).
+local playerLastLapCross = {}
+
+-- Fast Lap (independiente de Qualy): el tiempo de CADA vuelta de
+-- carrera (calculado entre cruces consecutivos de meta), el mejor
+-- personal de cada piloto y el mejor de todos.
+local playerLastMetaCrossTick = {}
+local fastLapTimes            = {} -- [uid] = mejor tiempo personal (segundos)
+local fastLapOverallBest      = nil -- { uid=, name=, time= }
+
+-- Sanciones: segundos acumulados por jugador (empiezan en 0)
+local playerPenalties = {}
+
+-- Red Flag: cuando esta activa, la meta deja de contar vueltas
+local redFlagActive = false
+
+-- Orden de posiciones de carrera (estilo F1). Es una lista ordenada
+-- de UserIds. Normalmente se reordena por vueltas, pero un
+-- adelantamiento (deteccion ADL) puede mover posiciones manualmente
+-- sin esperar a que cambien las vueltas.
+local raceOrder = {}   -- { userId1, userId2, userId3, ... } en orden de posicion
+
+-- Rezagados / CC / adelantamientos en vivo (ver pestana "Rezagados").
+-- deficit[uid] = vueltas que lleva de menos respecto al lider (rezagado real)
+-- cc[uid]      = { slot, deficit, t0, manual } coche esperando en pista (CC)
+local LD = { deficit = {}, cc = {}, autoCC = true, ccWait = 8, overtakes = true, graceUntil = 0, lagMul = 1 }
+
+-- Onboard
+local onboardActive   = false
+local spectatingIndex = 1
+local onbCam4CF = nil
+local onbCamMode = 1       -- 1 original, 2 lateral derecha, 3 sobre el casco
+local spectatingUid = nil   -- el onboard sigue a este UserId (no a un indice)
+local onboardConn     = nil
+
+-- ============================================================
+-- SISTEMA CC (cuadros blancos configurables con nombre)
+-- ccBoxes: lista de { id=, box=Part, sel=SelectionBox, name=string }
+-- ============================================================
+local ccBoxes    = {}
+local ccIdCounter = 1
+local ccPlayerState = {} -- { [ccId .. "_" .. userId] = "outside"|"inside" }
+
+-- ============================================================
+-- SISTEMA DE CHOQUES (colisiones entre autos de Brookhaven)
+-- crashLogEntries: lista de { id=, text= }
+-- ============================================================
+local crashLogEntries = {}
+local crashIdCounter  = 1
+local collisionState  = {} -- { [uidA.."_"..uidB] = true/false } evita duplicados
+
+-- ============================================================
+-- LOG DE EVENTOS DE CARRERA (para informe a Discord)
+-- Registra automaticamente adelantamientos, banderas,
+-- choques y otros eventos durante la sesion.
+-- ============================================================
+local WEBHOOK_FILE     = "F1M_webhook.txt"
+local DISCORD_WEBHOOK  = "" -- se configura desde el boton "Webhook" (se guarda solo en tu dispositivo)
+pcall(function()
+    if isfile and readfile and isfile(WEBHOOK_FILE) then
+        local w = readfile(WEBHOOK_FILE):gsub("%s+", "")
+        if w:match("^https://discord%.com/api/webhooks/") or w:match("^https://discordapp%.com/api/webhooks/") then
+            DISCORD_WEBHOOK = w
+        end
+    end
+end)
+local raceLog          = {}
+local raceStartTime    = nil
+local maxVehicleSpeeds = {}
+local crashLog         = {}
+local prevSpeeds       = {}
+
+-- Cola de mensajes Discord (respeta limite 1 msg / 2s de Discord)
+local discordQueue   = {}
+local discordSending = false
+
+-- Limite de velocidad (editable desde Config, con decimales)
+local speedLimit          = 70.0
+local playerSpeedLimits   = {}   -- [uid] = limite individual (si no hay, usa speedLimit)
+local speedAlertCooldown  = {}   -- { [userId] = tick() del ultimo aviso }
+
+local function logEvent(msg)
+    local timestamp = ""
+    if raceStartTime then
+        local elapsed = tick() - raceStartTime
+        local m = math.floor(elapsed / 60)
+        local s = math.floor(elapsed % 60)
+        timestamp = string.format("[%d:%02d] ", m, s)
+    end
+    table.insert(raceLog, timestamp .. msg)
+end
+
+-- Enviar evento a Discord EN TIEMPO REAL usando request() de Delta.
+-- Se encola para no superar el limite de velocidad de la API de Discord.
+local function sendDiscordEvent(message)
+    if DISCORD_WEBHOOK == "" then return end -- sin webhook configurado
+    table.insert(discordQueue, message)
+    if discordSending then return end
+    discordSending = true
+    task.spawn(function()
+        while #discordQueue > 0 do
+            local msg = table.remove(discordQueue, 1)
+            local ts = ""
+            if raceStartTime then
+                local el = tick() - raceStartTime
+                ts = string.format(" `[%d:%02d]`", math.floor(el/60), math.floor(el%60))
+            end
+            local payload = '{"username":"F1M Race System",'
+                .. '"avatar_url":"https://i.imgur.com/4M34hi2.png",'
+                .. '"embeds":[{"description":"' .. msg:gsub('"','\\"'):gsub('\n','\\n') .. ts .. '",'
+                .. '"color":14177041,'
+                .. '"footer":{"text":"F1M Race System \xE2\x80\x94 Brookhaven"}}]}'
+            pcall(function()
+                request({
+                    Url     = DISCORD_WEBHOOK,
+                    Method  = "POST",
+                    Headers = {["Content-Type"] = "application/json"},
+                    Body    = payload
+                })
+            end)
+            task.wait(2.2)
+        end
+        discordSending = false
+    end)
+end
+
+-- ============================================================
+-- FUNCIONES AUXILIARES
+-- ============================================================
+local function getAllPlayers()
+    return Players:GetPlayers()
+end
+
+-- Nombres personalizados (Config > Cambiar nombres). Si un usuario no
+-- tiene alias se usa su usuario original de Roblox.
+local playerAlias = {} -- [userId] = "Alex Seer"
+local function dn(plr)
+    if not plr then return "?" end
+    local a = playerAlias[plr.UserId]
+    if a and a ~= "" then return a end
+    return plr.Name
+end
+-- Abreviatura de 3 letras para la barra de posiciones (ALE, VER, ...)
+local function abbr3(plr)
+    local n = dn(plr)
+    local clean = (n:gsub("[^%a]", ""))
+    if #clean < 3 then clean = (n:gsub("%s", "")) end
+    local cut = clean
+    local ok, off = pcall(utf8.offset, clean, 4)
+    if ok and off then cut = clean:sub(1, off - 1) end
+    cut = string.upper(cut)
+    if cut == "" then cut = "???" end
+    return cut
+end
+
+-- ============================================================
+-- SISTEMA DE GAP (estilo F1)
+-- Cuando el piloto que va MAS ADELANTE (mayor conteo: vueltas o
+-- pasadas por un sector) hace su cruce, se marca como "lider" de ese
+-- cruce y arranca un cronometro. Los demas pilotos quedan en estado
+-- "pending" (su gap se ve corriendo en vivo, actualizado por
+-- segundo) hasta que ELLOS TAMBIEN crucen: ahi su gap se congela
+-- (el tiempo que tardaron en alcanzar ese cruce desde que el lider
+-- lo hizo). El mismo sistema sirve para la meta y para cada sector.
+-- ============================================================
+local function makeGapTracker()
+    return {
+        leaderTick = nil,
+        state = {}, -- [uid] = "leader" | "pending" | "locked"
+        value = {}, -- [uid] = segundos (congelado)
+    }
+end
+
+local function gapOnCross(tracker, crossedUid, getCount)
+    local newCount = getCount(crossedUid)
+    local isNewLeader = true
+    for _, otherPlr in ipairs(getAllPlayers()) do
+        if otherPlr.UserId ~= crossedUid then
+            local otherCount = getCount(otherPlr.UserId)
+            if otherCount >= newCount then
+                isNewLeader = false
+                break
+            end
+        end
+    end
+
+    if isNewLeader then
+        tracker.leaderTick = tick()
+        for _, plr in ipairs(getAllPlayers()) do
+            if plr.UserId == crossedUid then
+                tracker.state[plr.UserId] = "leader"
+                tracker.value[plr.UserId] = nil
+            else
+                tracker.state[plr.UserId] = "pending"
+                tracker.value[plr.UserId] = nil
+            end
+        end
+    else
+        if tracker.leaderTick then
+            tracker.value[crossedUid] = tick() - tracker.leaderTick
+        end
+        tracker.state[crossedUid] = "locked"
+    end
+end
+
+local function resetGapTracker(tracker)
+    tracker.leaderTick = nil
+    tracker.state = {}
+    tracker.value = {}
+end
+
+local function formatGap(tracker, uid)
+    local state = tracker.state[uid]
+    if state == "leader" then
+        return "GAP", Color3.fromRGB(255,220,50)
+    elseif state == "pending" and tracker.leaderTick then
+        local live = tick() - tracker.leaderTick
+        return "+" .. string.format("%.1f", live), Color3.fromRGB(255,140,60)
+    elseif state == "locked" and tracker.value[uid] then
+        return "+" .. string.format("%.3f", tracker.value[uid]), Color3.fromRGB(150,255,150)
+    end
+    return "--", Color3.fromRGB(120,120,130)
+end
+
+local metaGapTracker = makeGapTracker()
+
+local sectorPassCount   = { cyan = {}, yellow = {}, red = {} }
+local sectorInsideState = { cyan = {}, yellow = {}, red = {} }
+local sectorGapTrackers = { cyan = makeGapTracker(), yellow = makeGapTracker(), red = makeGapTracker() }
+
+local function formatTime(seconds)
+    if not seconds then return "--:--.---" end
+    local mins = math.floor(seconds / 60)
+    local secs = math.floor(seconds % 60)
+    local ms   = math.floor((seconds % 1) * 1000)
+    return string.format("%d:%02d.%03d", mins, secs, ms)
+end
+
+local function formatSpeed(v)
+    if v == 0 then return "0 km" end
+    -- string.format("%.1f") usa el redondeo correcto del sistema,
+    -- sin errores de punto flotante como los de math.floor(v*10+0.5)/10
+    local s = string.format("%.1f", v)
+    -- Quitar el ".0" si el valor es entero (ej. "50.0" -> "50 km")
+    if s:sub(-2) == ".0" then
+        return s:sub(1, -3) .. " km"
+    end
+    return s .. " km"
+end
+
+local function getCharacterPosition(player)
+    local char = player.Character
+    if char then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp then return hrp.Position end
+    end
+    return nil
+end
+
+local function isInsideBox(pos, box)
+    if not box or not pos then return false end
+    local rel = box.CFrame:PointToObjectSpace(pos)
+    local s   = box.Size
+    return math.abs(rel.X) <= s.X / 2
+       and math.abs(rel.Y) <= s.Y / 2
+       and math.abs(rel.Z) <= s.Z / 2
+end
+
+-- Deteccion por trayectoria: un auto rapido (o con lag) puede "saltar" un
+-- cuadro delgado entre dos chequeos. segmentHitsBox revisa si el tramo
+-- entre la posicion anterior y la actual atraviesa el cuadro.
+local function slabClip(o, d, h, tmin, tmax)
+    if math.abs(d) < 1e-6 then
+        if o < -h or o > h then return nil end
+        return tmin, tmax
+    end
+    local t1, t2 = (-h - o) / d, (h - o) / d
+    if t1 > t2 then t1, t2 = t2, t1 end
+    if t1 > tmin then tmin = t1 end
+    if t2 < tmax then tmax = t2 end
+    if tmin > tmax then return nil end
+    return tmin, tmax
+end
+
+local function segmentHitsBox(a, b, box)
+    local cf = box.CFrame
+    local p0 = cf:PointToObjectSpace(a)
+    local p1 = cf:PointToObjectSpace(b)
+    local d  = p1 - p0
+    local h  = box.Size * 0.5
+    local tmin, tmax = 0, 1
+    tmin, tmax = slabClip(p0.X, d.X, h.X, tmin, tmax)
+    if not tmin then return false end
+    tmin, tmax = slabClip(p0.Y, d.Y, h.Y, tmin, tmax)
+    if not tmin then return false end
+    tmin, tmax = slabClip(p0.Z, d.Z, h.Z, tmin, tmax)
+    return tmin ~= nil
+end
+
+local lastPosTag = {} -- [tag] = { pos=, t= }
+-- Devuelve (dentro, atraveso_entre_chequeos)
+local function boxHit(tag, pos, box)
+    if not box or not pos then return false, false end
+    local rec = lastPosTag[tag]
+    local now = tick()
+    local lastPos, lastT
+    if rec then
+        lastPos, lastT = rec.pos, rec.t
+        rec.pos, rec.t = pos, now  -- se reutiliza la tabla (sin crear basura)
+    else
+        lastPosTag[tag] = { pos = pos, t = now }
+    end
+    local inside = isInsideBox(pos, box)
+    local swept = false
+    if not inside and lastPos and (now - lastT) < 0.6 and (pos - lastPos).Magnitude < 600 then
+        swept = segmentHitsBox(lastPos, pos, box)
+    end
+    return inside, swept
+end
+
+-- Encuentra el Model del auto (Brookhaven) en el que esta sentado un
+-- Player, junto con su asiento. Devuelve nil si no esta en un auto.
+-- IMPORTANTE: los autos de Brookhaven pueden tener sub-modelos
+-- anidados (ej. un modelo pequeno solo para el chasis/asiento dentro
+-- de uno mas grande que incluye toda la carroceria y efectos como el
+-- del Nitro/Boost). Por eso subimos hasta el modelo MAS ALTO antes de
+-- workspace, en vez de quedarnos con el primer ancestro Model que
+-- encontremos (que podria ser solo una parte incompleta del auto).
+-- Solo nos interesan autos: Brookhaven usa VehicleSeat para vehiculos
+-- (autos, motos, etc.) y Seat para asientos normales (bancas, sillas).
+-- Filtrar por VehicleSeat evita que todos los sistemas de deteccion
+-- (velocidad, boost, CC, choques) procesen jugadores que solo estan
+-- sentados en una banca, ahorrando trabajo innecesario cada frame.
+local function isInVehicleSeat(hum)
+    return hum ~= nil and hum.SeatPart ~= nil and hum.SeatPart:IsA("VehicleSeat")
+end
+
+local function getPlayerVehicleModel(plr)
+    local char = plr.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not isInVehicleSeat(hum) then return nil end
+
+    local current = hum.SeatPart
+    local topModel = nil
+    local depth = 0
+    while current and current ~= workspace and depth < 60 do
+        if current:IsA("Model") then
+            topModel = current
+        end
+        current = current.Parent
+        depth = depth + 1
+    end
+
+    return topModel, hum.SeatPart
+end
+
+-- Devuelve un BasePart de referencia (centro aproximado) de un modelo de auto
+local function getVehicleReferencePart(model)
+    if not model then return nil end
+    return model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+end
+
+-- ============================================================
+-- ORDEN DE POSICIONES DE CARRERA (estilo F1)
+-- raceOrder es una lista ordenada de UserIds. Se sincroniza con
+-- los jugadores actuales (agrega nuevos al final, quita los que
+-- se fueron) y normalmente se reordena por numero de vueltas.
+-- ============================================================
+local function syncRaceOrder()
+    local current = Players:GetPlayers()
+    local currentIds = {}
+    for _, plr in ipairs(current) do
+        currentIds[plr.UserId] = true
+    end
+
+    -- Quitar de raceOrder a los que ya no estan
+    for i = #raceOrder, 1, -1 do
+        if not currentIds[raceOrder[i]] then
+            table.remove(raceOrder, i)
+        end
+    end
+
+    -- Agregar al final los jugadores nuevos que no estan en raceOrder
+    local inOrder = {}
+    for _, uid in ipairs(raceOrder) do inOrder[uid] = true end
+    for _, plr in ipairs(current) do
+        if not inOrder[plr.UserId] then
+            table.insert(raceOrder, plr.UserId)
+        end
+    end
+end
+
+-- Reordena raceOrder por vueltas (de mayor a menor). Cuando dos
+-- pilotos tienen las mismas vueltas, gana el que cruzo esa vuelta
+-- PRIMERO (menor playerLapTimestamp). Esto es determinista y no
+-- depende de que table.sort sea estable (en Lua no lo es), que era
+-- la causa de que la barra de posiciones se viera mal antes.
+local function reorderByLaps()
+    syncRaceOrder()
+    -- Los coches en CC se apartan y se reinsertan en su puesto congelado
+    local held
+    local main = raceOrder
+    if next(LD.cc) then
+        held = {}
+        main = {}
+        for _, uid in ipairs(raceOrder) do
+            local e = LD.cc[uid]
+            if e then held[#held+1] = { uid = uid, slot = e.slot } else main[#main+1] = uid end
+        end
+        table.sort(held, function(a, b) return a.slot < b.slot end)
+    end
+    table.sort(main, function(a, b)
+        local la = playerLaps[a] or 0
+        local lb = playerLaps[b] or 0
+        if la ~= lb then
+            return la > lb
+        end
+        local ta = playerLapTimestamp[a] or math.huge
+        local tb = playerLapTimestamp[b] or math.huge
+        if ta ~= tb then
+            return ta < tb
+        end
+        return a < b -- ultimo desempate, puramente para ser deterministas
+    end)
+    if held then
+        for _, h in ipairs(held) do
+            table.insert(main, math.min(math.max(h.slot, 1), #main + 1), h.uid)
+        end
+        for i = #raceOrder, 1, -1 do raceOrder[i] = nil end
+        for i, uid in ipairs(main) do raceOrder[i] = uid end
+    end
+end
+
+-- Devuelve la lista de Player ordenada segun raceOrder (estilo F1)
+local function getOrderedPlayers()
+    syncRaceOrder()
+    local result = {}
+    for _, uid in ipairs(raceOrder) do
+        local plr = Players:GetPlayerByUserId(uid)
+        if plr then table.insert(result, plr) end
+    end
+    return result
+end
+
+-- ============================================================
+-- VELOCIDAD NATIVA BROOKHAVEN
+-- IMPORTANTE: un IntValue de Roblox SOLO guarda numeros enteros,
+-- por lo que si la velocidad real es 70.3, un IntValue jamas podra
+-- contener ese decimal (Roblox lo redondea automaticamente al
+-- guardarlo). Por eso aqui SIEMPRE se prioriza buscar un NumberValue
+-- primero (que si guarda decimales con precision exacta), y solo se
+-- usa un IntValue como ultimo recurso si no se encuentra nada mejor.
+-- ============================================================
+-- ============================================================
+-- CACHE de resolucion de velocidad: la busqueda completa (pasos 1-4,
+-- que puede recorrer TODOS los descendientes del modelo) solo se
+-- hace la PRIMERA vez que vemos cada auto. Las siguientes llamadas
+-- solo leen el valor ya encontrado (o usan 0 si no se encontro nada),
+-- en vez de repetir el escaneo completo 60 veces por segundo.
+-- ============================================================
+local speedSourceCache = {} -- [uid] = { model = Model, inst = ValueInstance|nil }
+
+local function resolveSpeedSource(seat, model)
+    local possibleNames = {
+        "Speed", "CurrentSpeed", "DisplaySpeed", "SpeedKMH", "SpeedoMeter",
+        "Speedometer", "SpeedValue", "Velocidad", "KMH", "Kmh"
+    }
+
+    for _, nm in ipairs(possibleNames) do
+        local v = seat:FindFirstChild(nm)
+        if v and v:IsA("NumberValue") then return v end
+    end
+
+    if model then
+        for _, nm in ipairs(possibleNames) do
+            local v = model:FindFirstChild(nm)
+            if v and v:IsA("NumberValue") then return v end
+        end
+        for _, desc in ipairs(model:GetDescendants()) do
+            if desc:IsA("NumberValue") then
+                local n = desc.Name:lower()
+                if n:find("speed") or n:find("vel") or n == "kmh" then return desc end
+            end
+        end
+    end
+
+    for _, nm in ipairs(possibleNames) do
+        local v = seat:FindFirstChild(nm)
+        if v and v:IsA("IntValue") then return v end
+    end
+    if model then
+        for _, nm in ipairs(possibleNames) do
+            local v = model:FindFirstChild(nm)
+            if v and v:IsA("IntValue") then return v end
+        end
+        for _, desc in ipairs(model:GetDescendants()) do
+            if desc:IsA("IntValue") then
+                local n = desc.Name:lower()
+                if n:find("speed") or n:find("vel") or n == "kmh" then return desc end
+            end
+        end
+    end
+
+    for _, v in pairs(seat:GetChildren()) do
+        if v:IsA("NumberValue") or v:IsA("IntValue") then
+            local n = v.Name:lower()
+            if n:find("speed") or n:find("vel") then return v end
+        end
+    end
+
+    return nil
+end
+
+local function getBrookhavenVehicleSpeed(player)
+    local char = player.Character
+    if not char then return 0 end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not isInVehicleSeat(hum) then return 0 end
+    local seat = hum.SeatPart
+    local model = seat:FindFirstAncestorOfClass("Model")
+
+    local uid = player.UserId
+    local cached = speedSourceCache[uid]
+    if cached and cached.model == model then
+        if cached.inst and cached.inst.Parent then
+            return math.abs(cached.inst.Value)
+        elseif cached.inst == nil then
+            return 0 -- ya sabemos que este auto no expone ningun valor de velocidad
+        end
+    end
+
+    local inst = resolveSpeedSource(seat, model)
+    speedSourceCache[uid] = { model = model, inst = inst }
+    if inst then
+        return math.abs(inst.Value)
+    end
+    return 0
+end
+
+-- ============================================================
+-- SUSPENSION Y DERIVA (pestana "Extras")
+-- Mismo patron que la velocidad: buscamos un value con un nombre
+-- conocido dentro del asiento o del modelo del auto, y lo cacheamos
+-- por auto para no repetir el escaneo completo cada vez.
+-- ============================================================
+local suspensionCache = {} -- [uid] = { model = Model, inst = ValueInstance|nil }
+local driftCache      = {} -- [uid] = { model = Model, inst = ValueInstance|nil }
+
+local function resolveNamedValue(seat, model, possibleNames)
+    for _, nm in ipairs(possibleNames) do
+        local v = seat:FindFirstChild(nm)
+        if v and (v:IsA("NumberValue") or v:IsA("IntValue") or v:IsA("StringValue")) then return v end
+    end
+    if model then
+        for _, nm in ipairs(possibleNames) do
+            local v = model:FindFirstChild(nm)
+            if v and (v:IsA("NumberValue") or v:IsA("IntValue") or v:IsA("StringValue")) then return v end
+        end
+        for _, desc in ipairs(model:GetDescendants()) do
+            if desc:IsA("NumberValue") or desc:IsA("IntValue") or desc:IsA("StringValue") then
+                local n = desc.Name:lower()
+                for _, nm in ipairs(possibleNames) do
+                    if n == nm:lower() then return desc end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local SUSPENSION_NAMES = {
+    "Suspension", "Suspencion", "Suspensión", "SuspensionStiffness",
+    "SuspensionTravel", "SuspensionHeight", "Susp", "SuspensionSetting"
+}
+local DRIFT_NAMES = {
+    "Drift", "DriftValue", "Deriva", "DriftFactor", "DriftGrip",
+    "Traction", "Grip", "TireGrip"
+}
+
+-- Busqueda extendida: ademas de los nombres exactos, mira Atributos y
+-- cualquier Value / Atributo cuyo nombre CONTENGA una palabra clave.
+local SUSPENSION_KEYS = { "suspen", "suspens", "susp" }
+local DRIFT_KEYS      = { "drift", "deriv" }
+
+local function nameHasKey(name, keys)
+    local n = name:lower()
+    for _, k in ipairs(keys) do
+        if n:find(k, 1, true) then return true end
+    end
+    return false
+end
+
+local function isValueObj(o)
+    return o:IsA("NumberValue") or o:IsA("IntValue") or o:IsA("StringValue")
+end
+
+-- Devuelve una "fuente": { inst=Value } o { inst=Instance, attr="Nombre" }
+local function findExtraSource(seat, model, names, keys)
+    local v = resolveNamedValue(seat, model, names)
+    if v then return { inst = v } end
+    local roots = { seat }
+    if model then table.insert(roots, model) end
+    for _, root in ipairs(roots) do
+        local okA, attrs = pcall(function() return root:GetAttributes() end)
+        if okA and attrs then
+            for an, _ in pairs(attrs) do
+                if nameHasKey(an, keys) then return { inst = root, attr = an } end
+            end
+        end
+    end
+    if model then
+        local n = 0
+        for _, d in ipairs(model:GetDescendants()) do
+            n = n + 1
+            if n > 3000 then break end
+            if isValueObj(d) and nameHasKey(d.Name, keys) then return { inst = d } end
+            local okA, attrs = pcall(function() return d:GetAttributes() end)
+            if okA and attrs then
+                for an, _ in pairs(attrs) do
+                    if nameHasKey(an, keys) then return { inst = d, attr = an } end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function readExtraSource(src)
+    if not src or not src.inst or not src.inst.Parent then return nil end
+    if src.attr then
+        local ok, v = pcall(function() return src.inst:GetAttribute(src.attr) end)
+        return ok and v or nil
+    end
+    return src.inst.Value
+end
+
+-- Respaldo para suspension: promedio de la longitud libre de los resortes
+-- (SpringConstraint) del auto, si el juego los usa.
+local function springFallback(model)
+    if not model then return nil end
+    local sum, n = 0, 0
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("SpringConstraint") then
+            sum = sum + d.FreeLength
+            n = n + 1
+        end
+    end
+    if n > 0 then return sum / n end
+    return nil
+end
+
+local function getExtraValue(player, cache, names, keys, withSpring)
+    local char = player.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not isInVehicleSeat(hum) then return nil end
+    local seat = hum.SeatPart
+    local model = getPlayerVehicleModel(player) or seat:FindFirstAncestorOfClass("Model")
+
+    local uid = player.UserId
+    local c = cache[uid]
+    if c and c.model == model then
+        if c.src and c.src.inst and c.src.inst.Parent then
+            return readExtraSource(c.src)
+        elseif c.src == nil and tick() - c.t < 4 then
+            return withSpring and springFallback(model) or nil
+        end
+    end
+    local src = findExtraSource(seat, model, names, keys)
+    cache[uid] = { model = model, src = src, t = tick() }
+    if src then return readExtraSource(src) end
+    return withSpring and springFallback(model) or nil
+end
+
+-- Brookhaven guarda estos datos como ATRIBUTOS del modelo del auto
+-- (Vehicles.<Usuario>Car): SuspensionLevel y DriftStrength.
+local function readCarAttr(player, attrName)
+    local model = getPlayerVehicleModel(player)
+    if not model then return nil end
+    local ok, v = pcall(function() return model:GetAttribute(attrName) end)
+    if ok then return v end
+    return nil
+end
+
+local function getBrookhavenSuspension(player)
+    local v = readCarAttr(player, "SuspensionLevel")
+    if v ~= nil then return v end
+    return getExtraValue(player, suspensionCache, SUSPENSION_NAMES, SUSPENSION_KEYS, false)
+end
+
+local function getBrookhavenDrift(player)
+    local v = readCarAttr(player, "DriftStrength")
+    if v ~= nil then return v end
+    return getExtraValue(player, driftCache, DRIFT_NAMES, DRIFT_KEYS, false)
+end
+
+-- ============================================================
+-- GUI PRINCIPAL
+-- Todo lo que sigue esta envuelto en una funcion anonima (IIFE)
+-- para que sus variables "local" tengan su PROPIO scope de funcion
+-- y no compartan el contador de 200 locales con el chunk principal.
+-- Esto evita errores silenciosos de carga en algunos entornos/executors
+-- cuando un script tiene muchas variables locales en el nivel superior.
+-- ============================================================
+local function buildF1MSystem()
+
+-- Eliminar GUI anterior si existe (para re-ejecuciones)
+local oldGui = PlayerGui:FindFirstChild("F1MRaceSystem")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name           = "F1MRaceSystem"
+ScreenGui.ResetOnSpawn   = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent         = PlayerGui
+
+-- Declaraciones adelantadas (se definen mas abajo, pero se usan antes)
+local ccPendingBox   = nil
+local ccPendingSel   = nil
+local openCCNamePrompt
+local updateCCListPanel
+local updateCCLogPanel
+local updateCrashPanel
+local playReplay
+local updateSectorListPanel
+local qualyActive  = false
+local qualyEndShared = nil   -- tick en que termina la sesion de qualy
+local QP = { on=false, phase=0, elim={}, dur={300,300,300}, cut={5,5} } -- modo Q1/Q2/Q3
+local updateFastLapsPanel
+local updateQualyCountdown
+local updateFastLapPanel
+local updateSanctionsPanel
+local updateExtrasPanel
+local updateTiresPanel
+local setF1BarEdit
+local setBattleAuto
+local updatePistaPanel
+local isInPits
+local tireFreshHook
+local extraPendingBox
+local qualyLapHook
+local onbOverlayUpdate, onbOverlayHide, qualyUiHook, setQualyBarEdit
+local onbOverlayReplay, onbOverlayFlare, onbOverlaySetHidden, onbHideExtras, qualyLiveInfo
+local getTireInfo
+local removeTrackBox
+local updateTelemetryPanel
+local tireLife = { soft = 0, medium = 0, hard = 0 } -- vueltas de vida por compuesto (0 = sin limite)
+local addCCLogEntry
+local startCCReplayCapture
+local replayPlaying = false
+local placingCC = false
+local createTrackBox
+
+-- ============================================================
+-- PANTALLA DE CARGA (9 segundos)
+-- ============================================================
+local LoadScreen = Instance.new("Frame")
+LoadScreen.Name             = "LoadScreen"
+LoadScreen.Size             = UDim2.new(1,0,1,0)
+LoadScreen.BackgroundColor3 = Color3.fromRGB(10,10,18)
+LoadScreen.BorderSizePixel  = 0
+LoadScreen.ZIndex           = 200
+LoadScreen.Parent           = ScreenGui
+
+local loadTitle = Instance.new("TextLabel")
+loadTitle.Size               = UDim2.new(0,500,0,60)
+loadTitle.Position           = UDim2.new(0.5,-250,0.35,0)
+loadTitle.BackgroundTransparency = 1
+loadTitle.Text               = "Foxy's Code Vault"
+loadTitle.TextColor3         = Color3.fromRGB(220,30,30)
+loadTitle.Font               = Enum.Font.GothamBold
+loadTitle.TextSize           = 40
+loadTitle.ZIndex             = 201
+loadTitle.Parent             = LoadScreen
+
+local loadSubtitle = Instance.new("TextLabel")
+loadSubtitle.Size            = UDim2.new(0,400,0,30)
+loadSubtitle.Position        = UDim2.new(0.5,-200,0.44,0)
+loadSubtitle.BackgroundTransparency = 1
+loadSubtitle.Text            = "Iniciando sistema de carrera..."
+loadSubtitle.TextColor3      = Color3.fromRGB(180,180,180)
+loadSubtitle.Font            = Enum.Font.Gotham
+loadSubtitle.TextSize        = 16
+loadSubtitle.ZIndex          = 201
+loadSubtitle.Parent          = LoadScreen
+
+local barBg = Instance.new("Frame")
+barBg.Size              = UDim2.new(0,460,0,22)
+barBg.Position          = UDim2.new(0.5,-230,0.52,0)
+barBg.BackgroundColor3  = Color3.fromRGB(40,40,55)
+barBg.BorderSizePixel   = 0
+barBg.ZIndex            = 201
+barBg.Parent            = LoadScreen
+Instance.new("UICorner", barBg).CornerRadius = UDim.new(0,11)
+
+local barFill = Instance.new("Frame")
+barFill.Size            = UDim2.new(0,0,1,0)
+barFill.BackgroundColor3 = Color3.fromRGB(220,30,30)
+barFill.BorderSizePixel = 0
+barFill.ZIndex          = 202
+barFill.Parent          = barBg
+Instance.new("UICorner", barFill).CornerRadius = UDim.new(0,11)
+
+local loadStatus = Instance.new("TextLabel")
+loadStatus.Size             = UDim2.new(0,460,0,30)
+loadStatus.Position         = UDim2.new(0.5,-230,0.57,0)
+loadStatus.BackgroundTransparency = 1
+loadStatus.Text             = "Cargando archivos..."
+loadStatus.TextColor3       = Color3.fromRGB(200,200,200)
+loadStatus.Font             = Enum.Font.Gotham
+loadStatus.TextSize         = 14
+loadStatus.ZIndex           = 201
+loadStatus.Parent           = LoadScreen
+
+TweenService:Create(barFill, TweenInfo.new(9, Enum.EasingStyle.Linear), {
+    Size = UDim2.new(1,0,1,0)
+}):Play()
+
+task.spawn(function()
+    local msgs = {
+        "Cargando archivos...",
+        "Cargando menu...",
+        "Preparando sistema de carrera...",
+        "Configurando cronometros...",
+        "F1M system cargado correctamente!"
+    }
+    task.wait(0.2)  loadStatus.Text = msgs[1]
+    task.wait(2)    loadStatus.Text = msgs[2]
+    task.wait(2)    loadStatus.Text = msgs[3]
+    task.wait(2)    loadStatus.Text = msgs[4]
+    task.wait(2)    loadStatus.Text = msgs[5]
+    task.wait(1)
+    local fi = TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(LoadScreen, fi, { BackgroundTransparency = 1 }):Play()
+    for _, v in ipairs(LoadScreen:GetDescendants()) do
+        if v:IsA("TextLabel") then
+            TweenService:Create(v, fi, { TextTransparency = 1, BackgroundTransparency = 1 }):Play()
+        elseif v:IsA("Frame") then
+            TweenService:Create(v, fi, { BackgroundTransparency = 1 }):Play()
+        end
+    end
+    task.wait(0.7)
+    LoadScreen.Visible = false
+end)
+
+-- ============================================================
+-- BOTON DESTRUIR UI (esquina superior izquierda)
+-- Elimina toda la GUI del script dejando la pantalla limpia.
+-- ============================================================
+local destroyUIBtn = Instance.new("TextButton")
+destroyUIBtn.Name             = "DestroyUIBtn"
+destroyUIBtn.Size             = UDim2.new(0,100,0,28)
+destroyUIBtn.Position         = UDim2.new(0,8,0,8)
+destroyUIBtn.BackgroundColor3 = Color3.fromRGB(140,20,20)
+destroyUIBtn.TextColor3       = Color3.fromRGB(255,255,255)
+destroyUIBtn.Text             = "Destruir UI"
+destroyUIBtn.Font             = Enum.Font.GothamBold
+destroyUIBtn.TextSize         = 13
+destroyUIBtn.BorderSizePixel  = 0
+destroyUIBtn.ZIndex           = 60
+destroyUIBtn.Parent           = ScreenGui
+Instance.new("UICorner", destroyUIBtn).CornerRadius = UDim.new(0,6)
+local destroyStroke = Instance.new("UIStroke")
+destroyStroke.Color     = Color3.fromRGB(255,80,80)
+destroyStroke.Thickness = 1
+destroyStroke.Parent    = destroyUIBtn
+
+destroyUIBtn.MouseButton1Click:Connect(function()
+    -- Eliminar cuadros de meta/qualy/fastlap
+    if metaBox    and metaBox.Parent    then metaBox:Destroy()    end
+    if qualyBox   and qualyBox.Parent   then qualyBox:Destroy()   end
+    if fastLapBox and fastLapBox.Parent then fastLapBox:Destroy() end
+    -- Eliminar cuadros de sectores
+    if sectorBoxCyan   and sectorBoxCyan.Parent   then sectorBoxCyan:Destroy()   end
+    if sectorBoxYellow and sectorBoxYellow.Parent then sectorBoxYellow:Destroy() end
+    if sectorBoxRed    and sectorBoxRed.Parent    then sectorBoxRed:Destroy()    end
+    -- Eliminar cuadros CC
+    for _, entry in pairs(ccBoxes) do
+        if entry.box and entry.box.Parent then entry.box:Destroy() end
+        if entry.sel and entry.sel.Parent then entry.sel:Destroy() end
+    end
+    -- Restaurar camara
+    if onboardConn then onboardConn:Disconnect() end
+    Camera.CameraType = Enum.CameraType.Custom
+    -- Eliminar la GUI completa
+    ScreenGui:Destroy()
+end)
+
+-- ============================================================
+-- ALERTA DE EXCESO DE VELOCIDAD (arriba de la pantalla)
+-- ============================================================
+local speedAlertFrame = Instance.new("Frame")
+speedAlertFrame.Name              = "SpeedAlert"
+speedAlertFrame.Size              = UDim2.new(0,380,0,52)
+speedAlertFrame.Position          = UDim2.new(0.5,-190,0,-60)
+speedAlertFrame.BackgroundColor3  = Color3.fromRGB(220,30,30)
+speedAlertFrame.BackgroundTransparency = 0.1
+speedAlertFrame.BorderSizePixel   = 0
+speedAlertFrame.Visible           = false
+speedAlertFrame.ZIndex            = 70
+speedAlertFrame.Parent            = ScreenGui
+Instance.new("UICorner", speedAlertFrame).CornerRadius = UDim.new(0,10)
+local alertStroke = Instance.new("UIStroke")
+alertStroke.Color     = Color3.fromRGB(255,100,100)
+alertStroke.Thickness = 2
+alertStroke.Parent    = speedAlertFrame
+
+local speedAlertText = Instance.new("TextLabel")
+speedAlertText.Size              = UDim2.new(1,-10,1,0)
+speedAlertText.Position          = UDim2.new(0,5,0,0)
+speedAlertText.BackgroundTransparency = 1
+speedAlertText.Text              = "EXCESO DE VELOCIDAD"
+speedAlertText.TextColor3        = Color3.fromRGB(255,255,255)
+speedAlertText.Font              = Enum.Font.GothamBold
+speedAlertText.TextSize          = 16
+speedAlertText.TextWrapped       = true
+speedAlertText.ZIndex            = 71
+speedAlertText.Parent            = speedAlertFrame
+
+-- Mostrar alerta con animacion de entrada/salida
+local alertVisible   = false
+local alertHideTask  = nil
+local function showAlertText(text, color)
+    speedAlertText.Text = text
+    speedAlertFrame.BackgroundColor3 = color or Color3.fromRGB(220,30,30)
+    if not alertVisible then
+        alertVisible = true
+        speedAlertFrame.Visible = true
+        TweenService:Create(speedAlertFrame, TweenInfo.new(0.3, Enum.EasingStyle.Back), {
+            Position = UDim2.new(0.5,-190,0,8)
+        }):Play()
+    end
+    if alertHideTask then task.cancel(alertHideTask) end
+    alertHideTask = task.delay(3, function()
+        TweenService:Create(speedAlertFrame, TweenInfo.new(0.3, Enum.EasingStyle.Quad), {
+            Position = UDim2.new(0.5,-190,0,-60)
+        }):Play()
+        task.wait(0.35)
+        speedAlertFrame.Visible = false
+        alertVisible = false
+    end)
+end
+
+local function showSpeedAlert(playerName, spd, lim)
+    showAlertText("EXCESO: " .. playerName .. " - " .. formatSpeed(spd) .. " (lim. " .. formatSpeed(lim or speedLimit) .. ")", Color3.fromRGB(220,30,30))
+end
+
+-- ============================================================
+-- BOTON F.C.V (antes F1M)
+-- ============================================================
+local F1MButton = Instance.new("TextButton")
+F1MButton.Name             = "F1MButton"
+F1MButton.Size             = UDim2.new(0,70,0,40)
+F1MButton.Position         = UDim2.new(0,12,0.5,-20)
+F1MButton.BackgroundColor3 = Color3.fromRGB(200,20,20)
+F1MButton.TextColor3       = Color3.fromRGB(255,255,255)
+F1MButton.Text             = "F.C.V"
+F1MButton.Font             = Enum.Font.GothamBold
+F1MButton.TextSize         = 18
+F1MButton.BorderSizePixel  = 0
+F1MButton.ZIndex           = 10
+F1MButton.Parent           = ScreenGui
+Instance.new("UICorner", F1MButton).CornerRadius = UDim.new(0,8)
+local btnStroke = Instance.new("UIStroke")
+btnStroke.Color     = Color3.fromRGB(255,80,80)
+btnStroke.Thickness = 2
+btnStroke.Parent    = F1MButton
+
+-- Boton CC (Chicanes/Controles) - arriba del boton F.C.V, color blanco
+local CCButton = Instance.new("TextButton")
+CCButton.Name             = "CCButton"
+CCButton.Size             = UDim2.new(0,70,0,40)
+CCButton.Position         = UDim2.new(0,12,0.5,-72)
+CCButton.BackgroundColor3 = Color3.fromRGB(255,255,255)
+CCButton.TextColor3       = Color3.fromRGB(20,20,20)
+CCButton.Text             = "CC"
+CCButton.Font             = Enum.Font.GothamBold
+CCButton.TextSize         = 18
+CCButton.BorderSizePixel  = 0
+CCButton.ZIndex           = 10
+CCButton.Parent           = ScreenGui
+Instance.new("UICorner", CCButton).CornerRadius = UDim.new(0,8)
+local ccBtnStroke = Instance.new("UIStroke")
+ccBtnStroke.Color     = Color3.fromRGB(180,180,180)
+ccBtnStroke.Thickness = 2
+ccBtnStroke.Parent    = CCButton
+
+-- ============================================================
+-- DASHBOARD PRINCIPAL
+-- ============================================================
+local Dashboard = Instance.new("Frame")
+Dashboard.Name             = "Dashboard"
+Dashboard.Size             = UDim2.new(0,640,0,420)
+Dashboard.Position         = UDim2.new(0.5,-320,0.5,-210)
+Dashboard.BackgroundColor3 = Color3.fromRGB(10,10,14)
+Dashboard.BorderSizePixel  = 0
+Dashboard.Visible          = false
+Dashboard.ZIndex           = 20
+Dashboard.Parent           = ScreenGui
+Instance.new("UICorner", Dashboard).CornerRadius = UDim.new(0,12)
+local dashStroke = Instance.new("UIStroke")
+dashStroke.Color     = Color3.fromRGB(220,30,30)
+dashStroke.Thickness = 2
+dashStroke.Parent    = Dashboard
+
+local dashTitle = Instance.new("TextLabel")
+dashTitle.Size             = UDim2.new(1,0,0,38)
+dashTitle.BackgroundColor3 = Color3.fromRGB(225,20,20)
+dashTitle.Text             = "   F.C.V   |   RACE CONTROL"
+dashTitle.TextXAlignment   = Enum.TextXAlignment.Left
+dashTitle.TextColor3       = Color3.fromRGB(255,255,255)
+dashTitle.Font             = Enum.Font.GothamBlack
+dashTitle.TextSize         = 17
+dashTitle.BorderSizePixel  = 0
+dashTitle.ZIndex           = 21
+dashTitle.Parent           = Dashboard
+Instance.new("UICorner", dashTitle).CornerRadius = UDim.new(0,12)
+do -- degradado rojo -> carbon (estilo cabecera F1)
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0,   Color3.fromRGB(235,25,25)),
+        ColorSequenceKeypoint.new(0.6, Color3.fromRGB(140,10,10)),
+        ColorSequenceKeypoint.new(1,   Color3.fromRGB(30,6,6)),
+    })
+    g.Parent = dashTitle
+    -- franja de cuadros (bandera) bajo la cabecera
+    local COLS = 64
+    for row = 0, 1 do
+        for col = 0, COLS - 1 do
+            local sq = Instance.new("Frame")
+            sq.Size             = UDim2.new(1/COLS, 0, 0, 3)
+            sq.Position         = UDim2.new(col/COLS, 0, 0, 38 + row * 3)
+            sq.BorderSizePixel  = 0
+            sq.BackgroundColor3 = ((col + row) % 2 == 0) and Color3.fromRGB(240,240,240) or Color3.fromRGB(15,15,15)
+            sq.ZIndex           = 21
+            sq.Parent           = Dashboard
+        end
+    end
+end
+
+local TabBar = Instance.new("ScrollingFrame")
+TabBar.Size                   = UDim2.new(1,-20,0,36)
+TabBar.Position                = UDim2.new(0,10,0,46)
+TabBar.BackgroundColor3        = Color3.fromRGB(18,18,24)
+TabBar.BorderSizePixel         = 0
+TabBar.ZIndex                  = 21
+TabBar.ScrollingDirection      = Enum.ScrollingDirection.X
+TabBar.ScrollBarThickness      = 4
+TabBar.CanvasSize              = UDim2.new(0,0,0,0)
+TabBar.AutomaticCanvasSize     = Enum.AutomaticSize.X
+TabBar.Parent                  = Dashboard
+Instance.new("UICorner", TabBar).CornerRadius = UDim.new(0,8)
+
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.SortOrder     = Enum.SortOrder.LayoutOrder
+tabLayout.Padding       = UDim.new(0,4)
+tabLayout.Parent        = TabBar
+
+local tabPad = Instance.new("UIPadding")
+tabPad.PaddingLeft = UDim.new(0,6)
+tabPad.PaddingTop  = UDim.new(0,4)
+tabPad.Parent      = TabBar
+
+local ContentFrame = Instance.new("Frame")
+ContentFrame.Name             = "ContentFrame"
+ContentFrame.Size             = UDim2.new(1,-20,1,-100)
+ContentFrame.Position         = UDim2.new(0,10,0,90)
+ContentFrame.BackgroundColor3 = Color3.fromRGB(16,16,22)
+ContentFrame.BorderSizePixel  = 0
+ContentFrame.ZIndex           = 21
+ContentFrame.Parent           = Dashboard
+Instance.new("UICorner", ContentFrame).CornerRadius = UDim.new(0,8)
+do
+    local cs = Instance.new("UIStroke")
+    cs.Color = Color3.fromRGB(60,18,18)
+    cs.Thickness = 1
+    cs.Parent = ContentFrame
+end
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size             = UDim2.new(0,30,0,30)
+closeBtn.Position         = UDim2.new(1,-38,0,4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(180,20,20)
+closeBtn.Text             = "X"
+closeBtn.TextColor3       = Color3.fromRGB(255,255,255)
+closeBtn.Font             = Enum.Font.GothamBold
+closeBtn.TextSize         = 14
+closeBtn.BorderSizePixel  = 0
+closeBtn.ZIndex           = 25
+closeBtn.Parent           = Dashboard
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0,6)
+closeBtn.MouseButton1Click:Connect(function() Dashboard.Visible = false end)
+
+
+-- ============================================================
+-- SISTEMA DE PESTANAS (Dashboard F.C.V principal)
+-- ============================================================
+local activeTab = nil
+local tabPanels = {}
+
+local function createTab(name, order)
+    local btn = Instance.new("TextButton")
+    btn.Size             = UDim2.new(0,96,0,28)
+    btn.BackgroundColor3 = Color3.fromRGB(28,28,36)
+    btn.Text             = name
+    btn.TextColor3       = Color3.fromRGB(200,200,200)
+    btn.Font             = Enum.Font.GothamBold
+    btn.TextSize         = 11
+    btn.TextScaled       = false
+    btn.BorderSizePixel  = 0
+    btn.LayoutOrder      = order
+    btn.ZIndex           = 22
+    btn.Parent           = TabBar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0,6)
+    local tabSt = Instance.new("UIStroke")
+    tabSt.Color     = Color3.fromRGB(55,55,70)
+    tabSt.Thickness = 1
+    tabSt.Parent    = btn
+
+    local panel = Instance.new("Frame")
+    panel.Size               = UDim2.new(1,0,1,0)
+    panel.BackgroundTransparency = 1
+    panel.Visible            = false
+    panel.ZIndex             = 22
+    panel.Parent             = ContentFrame
+
+    tabPanels[name] = { btn = btn, panel = panel }
+    return btn, panel
+end
+
+local function switchTab(name)
+    for tname, t in pairs(tabPanels) do
+        t.panel.Visible = (tname == name)
+        if tname == name then
+            t.btn.BackgroundColor3 = Color3.fromRGB(200,20,20)
+            t.btn.TextColor3       = Color3.fromRGB(255,255,255)
+        else
+            t.btn.BackgroundColor3 = Color3.fromRGB(28,28,36)
+            t.btn.TextColor3       = Color3.fromRGB(200,200,200)
+        end
+    end
+    activeTab = name
+end
+
+-- ============================================================
+-- PESTANA: OBJETOS DE CARRERA
+-- ============================================================
+local tabObjBtn, tabObjPanel = createTab("Objetos", 1)
+tabObjBtn.MouseButton1Click:Connect(function() switchTab("Objetos") end)
+
+local function makeRaceBtn(parent, text, color, yPos)
+    local b = Instance.new("TextButton")
+    b.Size             = UDim2.new(0,200,0,44)
+    b.Position         = UDim2.new(0.5,-100,0,yPos)
+    b.BackgroundColor3 = color
+    b.Text             = text
+    b.TextColor3       = Color3.fromRGB(255,255,255)
+    b.Font             = Enum.Font.GothamBold
+    b.TextSize         = 15
+    b.BorderSizePixel  = 0
+    b.ZIndex           = 23
+    b.Parent           = parent
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,8)
+    return b
+end
+
+local btnColocarMeta  = makeRaceBtn(tabObjPanel, "Colocar Meta", Color3.fromRGB(30,160,60), 20)
+local btnQualy        = makeRaceBtn(tabObjPanel, "Qualy", Color3.fromRGB(230,120,10), 80)
+
+-- Variable alias para mantener compatibilidad con el resto del codigo
+local btnFastLaps = btnQualy
+
+-- Boton Sectores: tres franjas de color (cian, amarillo, rojo)
+local btnSectors = Instance.new("TextButton")
+btnSectors.Size             = UDim2.new(0,200,0,44)
+btnSectors.Position         = UDim2.new(0.5,-100,0,140)
+btnSectors.BackgroundColor3 = Color3.fromRGB(0,230,230)
+btnSectors.Text             = ""
+btnSectors.BorderSizePixel  = 0
+btnSectors.ZIndex           = 23
+btnSectors.Parent           = tabObjPanel
+Instance.new("UICorner", btnSectors).CornerRadius = UDim.new(0,8)
+local secThird1 = Instance.new("Frame")
+secThird1.Size             = UDim2.new(1/3,0,1,0)
+secThird1.Position         = UDim2.new(0,0,0,0)
+secThird1.BackgroundColor3 = Color3.fromRGB(0,230,230)
+secThird1.BorderSizePixel  = 0
+secThird1.ZIndex           = 23
+secThird1.Parent           = btnSectors
+Instance.new("UICorner", secThird1).CornerRadius = UDim.new(0,8)
+local secThird2 = Instance.new("Frame")
+secThird2.Size             = UDim2.new(1/3,0,1,0)
+secThird2.Position         = UDim2.new(1/3,0,0,0)
+secThird2.BackgroundColor3 = Color3.fromRGB(255,220,0)
+secThird2.BorderSizePixel  = 0
+secThird2.ZIndex           = 23
+secThird2.Parent           = btnSectors
+local secThird3 = Instance.new("Frame")
+secThird3.Size             = UDim2.new(1/3,0,1,0)
+secThird3.Position         = UDim2.new(2/3,0,0,0)
+secThird3.BackgroundColor3 = Color3.fromRGB(220,20,20)
+secThird3.BorderSizePixel  = 0
+secThird3.ZIndex           = 23
+secThird3.Parent           = btnSectors
+local secThird3Corner = Instance.new("UICorner")
+secThird3Corner.CornerRadius = UDim.new(0,8)
+secThird3Corner.Parent = secThird3
+local btnSectorsLabel = Instance.new("TextLabel")
+btnSectorsLabel.Size               = UDim2.new(1,0,1,0)
+btnSectorsLabel.BackgroundTransparency = 1
+btnSectorsLabel.Text               = "Sectores"
+btnSectorsLabel.TextColor3         = Color3.fromRGB(20,20,20)
+btnSectorsLabel.Font               = Enum.Font.GothamBold
+btnSectorsLabel.TextSize           = 14
+btnSectorsLabel.TextStrokeTransparency = 0.4
+btnSectorsLabel.ZIndex             = 24
+btnSectorsLabel.Parent             = btnSectors
+
+-- ============================================================
+-- MINI MENU DE SECTORES
+-- Envuelto en su propia funcion (IIFE) para que sus variables
+-- locales no se sumen al limite de locales de buildF1MSystem.
+-- Solo se exponen afuera los 4 valores que se usan mas adelante.
+-- ============================================================
+local SectorsDashboard, btnPlaceSectorCyan, btnPlaceSectorYellow, btnPlaceSectorRed = (function()
+local SectorsDashboard = Instance.new("Frame")
+SectorsDashboard.Name             = "SectorsDashboard"
+SectorsDashboard.Size             = UDim2.new(0,320,0,420)
+SectorsDashboard.Position         = UDim2.new(0.5,-160,0.5,-210)
+SectorsDashboard.BackgroundColor3 = Color3.fromRGB(14,14,22)
+SectorsDashboard.BorderSizePixel  = 0
+SectorsDashboard.Visible          = false
+SectorsDashboard.ZIndex           = 30
+SectorsDashboard.Parent           = ScreenGui
+Instance.new("UICorner", SectorsDashboard).CornerRadius = UDim.new(0,12)
+local secDashStroke = Instance.new("UIStroke")
+secDashStroke.Color     = Color3.fromRGB(0,230,230)
+secDashStroke.Thickness = 2
+secDashStroke.Parent    = SectorsDashboard
+
+local secDashTitle = Instance.new("TextLabel")
+secDashTitle.Size             = UDim2.new(1,0,0,36)
+secDashTitle.BackgroundColor3 = Color3.fromRGB(0,180,180)
+secDashTitle.Text             = "  Sectores"
+secDashTitle.TextColor3       = Color3.fromRGB(20,20,20)
+secDashTitle.Font             = Enum.Font.GothamBold
+secDashTitle.TextSize         = 16
+secDashTitle.BorderSizePixel  = 0
+secDashTitle.ZIndex           = 31
+secDashTitle.Parent           = SectorsDashboard
+Instance.new("UICorner", secDashTitle).CornerRadius = UDim.new(0,12)
+
+local secCloseBtn = Instance.new("TextButton")
+secCloseBtn.Size             = UDim2.new(0,28,0,28)
+secCloseBtn.Position         = UDim2.new(1,-34,0,4)
+secCloseBtn.BackgroundColor3 = Color3.fromRGB(180,20,20)
+secCloseBtn.Text             = "X"
+secCloseBtn.TextColor3       = Color3.fromRGB(255,255,255)
+secCloseBtn.Font             = Enum.Font.GothamBold
+secCloseBtn.TextSize         = 13
+secCloseBtn.BorderSizePixel  = 0
+secCloseBtn.ZIndex           = 32
+secCloseBtn.Parent           = SectorsDashboard
+Instance.new("UICorner", secCloseBtn).CornerRadius = UDim.new(0,6)
+secCloseBtn.MouseButton1Click:Connect(function() SectorsDashboard.Visible = false end)
+
+local function makeSectorPlaceBtn(color, text, yPos)
+    local b = Instance.new("TextButton")
+    b.Size             = UDim2.new(1,-20,0,38)
+    b.Position         = UDim2.new(0,10,0,yPos)
+    b.BackgroundColor3 = color
+    b.Text             = text
+    b.TextColor3       = Color3.fromRGB(20,20,20)
+    b.Font             = Enum.Font.GothamBold
+    b.TextSize         = 14
+    b.BorderSizePixel  = 0
+    b.ZIndex           = 31
+    b.Parent           = SectorsDashboard
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,8)
+    return b
+end
+
+local btnPlaceSectorCyan   = makeSectorPlaceBtn(Color3.fromRGB(0,230,230), "Colocar Sector Cian", 44)
+local btnPlaceSectorYellow = makeSectorPlaceBtn(Color3.fromRGB(255,220,0), "Colocar Sector Amarillo", 86)
+local btnPlaceSectorRed    = makeSectorPlaceBtn(Color3.fromRGB(220,20,20), "Colocar Sector Rojo", 128)
+
+local secListTitle = Instance.new("TextLabel")
+secListTitle.Size              = UDim2.new(1,-20,0,20)
+secListTitle.Position          = UDim2.new(0,10,0,174)
+secListTitle.BackgroundTransparency = 1
+secListTitle.Text              = "Tiempos por sector (estilo F1)"
+secListTitle.TextColor3        = Color3.fromRGB(180,180,190)
+secListTitle.Font              = Enum.Font.GothamSemibold
+secListTitle.TextSize          = 12
+secListTitle.TextXAlignment    = Enum.TextXAlignment.Left
+secListTitle.ZIndex            = 31
+secListTitle.Parent            = SectorsDashboard
+
+local secListScroll = Instance.new("ScrollingFrame")
+secListScroll.Size              = UDim2.new(1,-20,1,-200)
+secListScroll.Position          = UDim2.new(0,10,0,196)
+secListScroll.BackgroundColor3  = Color3.fromRGB(10,10,16)
+secListScroll.BorderSizePixel   = 0
+secListScroll.ScrollBarThickness = 6
+secListScroll.ZIndex            = 31
+secListScroll.Parent            = SectorsDashboard
+Instance.new("UICorner", secListScroll).CornerRadius = UDim.new(0,6)
+
+local secListLayout = Instance.new("UIListLayout")
+secListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+secListLayout.Padding   = UDim.new(0,4)
+secListLayout.Parent    = secListScroll
+
+updateSectorListPanel = function()
+    for _, c in ipairs(secListScroll:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    for i, plr in ipairs(getAllPlayers()) do
+        local row = Instance.new("Frame")
+        row.Size             = UDim2.new(1,-10,0,50)
+        row.BackgroundColor3 = (i%2==0) and Color3.fromRGB(18,18,28) or Color3.fromRGB(24,24,36)
+        row.BorderSizePixel  = 0
+        row.LayoutOrder      = i
+        row.ZIndex           = 32
+        row.Parent           = secListScroll
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0,5)
+
+        local nameL = Instance.new("TextLabel")
+        nameL.Size             = UDim2.new(1,-10,0,18)
+        nameL.Position         = UDim2.new(0,8,0,2)
+        nameL.BackgroundTransparency = 1
+        nameL.Text             = dn(plr)
+        nameL.TextColor3       = Color3.fromRGB(230,230,230)
+        nameL.Font             = Enum.Font.GothamSemibold
+        nameL.TextSize         = 12
+        nameL.TextXAlignment   = Enum.TextXAlignment.Left
+        nameL.ZIndex           = 33
+        nameL.Parent           = row
+
+        local chips = {
+            { color = "cyan",   swatch = Color3.fromRGB(0,230,230) },
+            { color = "yellow", swatch = Color3.fromRGB(255,220,0) },
+            { color = "red",    swatch = Color3.fromRGB(220,20,20) },
+        }
+        for idx, chip in ipairs(chips) do
+            local text, textColor = formatGap(sectorGapTrackers[chip.color], plr.UserId)
+            local chipFrame = Instance.new("Frame")
+            chipFrame.Size             = UDim2.new(0.33,-4,0,22)
+            chipFrame.Position         = UDim2.new((idx-1)/3,4,0,24)
+            chipFrame.BackgroundColor3 = Color3.fromRGB(14,14,22)
+            chipFrame.BorderSizePixel  = 0
+            chipFrame.ZIndex           = 33
+            chipFrame.Parent           = row
+            Instance.new("UICorner", chipFrame).CornerRadius = UDim.new(0,4)
+
+            local dot = Instance.new("Frame")
+            dot.Size             = UDim2.new(0,8,0,8)
+            dot.Position         = UDim2.new(0,5,0.5,-4)
+            dot.BackgroundColor3 = chip.swatch
+            dot.BorderSizePixel  = 0
+            dot.ZIndex           = 34
+            dot.Parent           = chipFrame
+            Instance.new("UICorner", dot).CornerRadius = UDim.new(1,0)
+
+            local chipL = Instance.new("TextLabel")
+            chipL.Size             = UDim2.new(1,-18,1,0)
+            chipL.Position         = UDim2.new(0,16,0,0)
+            chipL.BackgroundTransparency = 1
+            chipL.Text             = text
+            chipL.TextColor3       = textColor
+            chipL.Font             = Enum.Font.Code
+            chipL.TextSize         = 11
+            chipL.TextXAlignment   = Enum.TextXAlignment.Left
+            chipL.ZIndex           = 34
+            chipL.Parent           = chipFrame
+        end
+    end
+    secListScroll.CanvasSize = UDim2.new(0,0,0, secListLayout.AbsoluteContentSize.Y + 10)
+end
+
+return SectorsDashboard, btnPlaceSectorCyan, btnPlaceSectorYellow, btnPlaceSectorRed
+end)() -- fin del IIFE del mini menu de sectores
+
+-- ============================================================
+-- PESTANA: QUALY
+-- Envuelto en su propia funcion (IIFE) para que sus locales no
+-- cuenten contra el limite de buildF1MSystem.
+-- ============================================================
+;(function()
+local tabFLBtn, tabFLPanel = createTab("Qualy", 2)
+tabFLBtn.MouseButton1Click:Connect(function() switchTab("Qualy") end)
+
+-- Estado de la sesion de Qualy (cronometrada). qualyActive esta
+-- declarada arriba (forward-declared) porque la usan otras partes
+-- del script fuera de este bloque.
+local qualyEndTime = nil
+
+local qualyTimerFrame = Instance.new("Frame")
+qualyTimerFrame.Size             = UDim2.new(1,-20,0,40)
+qualyTimerFrame.Position         = UDim2.new(0,10,0,6)
+qualyTimerFrame.BackgroundColor3 = Color3.fromRGB(22,22,34)
+qualyTimerFrame.BorderSizePixel  = 0
+qualyTimerFrame.ZIndex           = 23
+qualyTimerFrame.Parent           = tabFLPanel
+Instance.new("UICorner", qualyTimerFrame).CornerRadius = UDim.new(0,8)
+
+local qualyDurationBox = Instance.new("TextBox")
+qualyDurationBox.Size             = UDim2.new(0,70,0,30)
+qualyDurationBox.Position         = UDim2.new(0,8,0.5,-15)
+qualyDurationBox.BackgroundColor3 = Color3.fromRGB(35,35,55)
+qualyDurationBox.Text             = "5:00"
+qualyDurationBox.PlaceholderText  = "5:00"
+qualyDurationBox.TextColor3       = Color3.fromRGB(255,180,60)
+qualyDurationBox.Font             = Enum.Font.GothamBold
+qualyDurationBox.TextSize         = 15
+qualyDurationBox.ClearTextOnFocus = false
+qualyDurationBox.BorderSizePixel  = 0
+qualyDurationBox.ZIndex           = 24
+qualyDurationBox.Parent           = qualyTimerFrame
+Instance.new("UICorner", qualyDurationBox).CornerRadius = UDim.new(0,6)
+
+local qualyStartBtn = Instance.new("TextButton")
+qualyStartBtn.Size             = UDim2.new(0,84,0,30)
+qualyStartBtn.Position         = UDim2.new(0,84,0.5,-15)
+qualyStartBtn.BackgroundColor3 = Color3.fromRGB(230,120,10)
+qualyStartBtn.Text             = "Iniciar"
+qualyStartBtn.TextColor3       = Color3.fromRGB(255,255,255)
+qualyStartBtn.Font             = Enum.Font.GothamBold
+qualyStartBtn.TextSize         = 13
+qualyStartBtn.BorderSizePixel  = 0
+qualyStartBtn.ZIndex           = 24
+qualyStartBtn.Parent           = qualyTimerFrame
+Instance.new("UICorner", qualyStartBtn).CornerRadius = UDim.new(0,6)
+
+
+-- ---------- Modo Q1 / Q2 / Q3 (configurable) ----------
+local qpFrame = Instance.new("Frame")
+qpFrame.Size             = UDim2.new(1,-20,0,80)
+qpFrame.Position         = UDim2.new(0,10,0,50)
+qpFrame.BackgroundColor3 = Color3.fromRGB(22,22,34)
+qpFrame.BorderSizePixel  = 0
+qpFrame.ZIndex           = 23
+qpFrame.Parent           = tabFLPanel
+Instance.new("UICorner", qpFrame).CornerRadius = UDim.new(0,8)
+
+local function qpMk(class, x, y, w, h, text, size)
+    local o = Instance.new(class)
+    o.Position = UDim2.new(0,x,0,y)
+    o.Size = UDim2.new(0,w,0,h)
+    o.Text = text
+    o.Font = Enum.Font.GothamBold
+    o.TextSize = size or 12
+    o.TextColor3 = Color3.fromRGB(255,255,255)
+    o.BackgroundColor3 = Color3.fromRGB(35,35,55)
+    o.BorderSizePixel = 0
+    o.ZIndex = 24
+    o.Parent = qpFrame
+    Instance.new("UICorner", o).CornerRadius = UDim.new(0,5)
+    return o
+end
+local qpToggle = qpMk("TextButton", 6, 5, 300, 22, "Modo Q1/Q2/Q3: OFF", 12)
+qpToggle.Size = UDim2.new(1,-12,0,22)
+qpToggle.BackgroundColor3 = Color3.fromRGB(70,70,84)
+local function qpLbl(x, y, w, t)
+    local l = qpMk("TextLabel", x, y, w, 20, t, 11)
+    l.BackgroundTransparency = 1
+    l.TextColor3 = Color3.fromRGB(170,170,185)
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    return l
+end
+qpLbl(6, 31, 40, "Dur.")
+local qpDur = {}
+for i = 1, 3 do
+    local b = qpMk("TextBox", 40 + (i-1)*64, 30, 58, 22, ({"5:00","4:00","3:00"})[i], 12)
+    b.PlaceholderText = "Q" .. i
+    b.TextColor3 = Color3.fromRGB(255,180,60)
+    b.ClearTextOnFocus = false
+    qpDur[i] = b
+end
+qpLbl(6, 55, 40, "Elim.")
+local qpCut = {}
+for i = 1, 2 do
+    local b = qpMk("TextBox", 40 + (i-1)*64, 54, 58, 22, "5", 12)
+    b.PlaceholderText = "Q" .. i
+    b.TextColor3 = Color3.fromRGB(255,120,120)
+    b.ClearTextOnFocus = false
+    qpCut[i] = b
+end
+local qpHelp = qpLbl(172, 54, 120, "tras Q1 / tras Q2")
+qpHelp.TextSize = 10
+
+local function qpParse(text)
+    local m, sc = tostring(text):match("^(%d+):(%d+)$")
+    if m then return tonumber(m)*60 + tonumber(sc) end
+    return tonumber(text)
+end
+qpToggle.MouseButton1Click:Connect(function()
+    QP.on = not QP.on
+    qpToggle.Text = QP.on and "Modo Q1/Q2/Q3: ON" or "Modo Q1/Q2/Q3: OFF"
+    qpToggle.BackgroundColor3 = QP.on and Color3.fromRGB(40,150,80) or Color3.fromRGB(70,70,84)
+end)
+
+local qualyCountdownLabel = Instance.new("TextLabel")
+qualyCountdownLabel.Size             = UDim2.new(0,120,0,30)
+qualyCountdownLabel.Position         = UDim2.new(1,-128,0.5,-15)
+qualyCountdownLabel.BackgroundTransparency = 1
+qualyCountdownLabel.Text             = "Detenida"
+qualyCountdownLabel.TextColor3       = Color3.fromRGB(200,200,200)
+qualyCountdownLabel.Font             = Enum.Font.GothamBold
+qualyCountdownLabel.TextSize         = 16
+qualyCountdownLabel.TextXAlignment   = Enum.TextXAlignment.Right
+qualyCountdownLabel.ZIndex           = 24
+qualyCountdownLabel.Parent           = qualyTimerFrame
+
+local flTitle = Instance.new("TextLabel")
+flTitle.Size               = UDim2.new(1,-20,0,26)
+flTitle.Position           = UDim2.new(0,10,0,136)
+flTitle.BackgroundTransparency = 1
+flTitle.Text               = "Qualy - Mejores tiempos"
+flTitle.TextColor3         = Color3.fromRGB(255,180,60)
+flTitle.Font               = Enum.Font.GothamBold
+flTitle.TextSize           = 15
+flTitle.TextXAlignment     = Enum.TextXAlignment.Left
+flTitle.ZIndex             = 23
+flTitle.Parent             = tabFLPanel
+
+-- ScrollFrame para los tiempos (deja espacio para el boton reset all abajo)
+local flScroll = Instance.new("ScrollingFrame")
+flScroll.Size              = UDim2.new(1,-20,1,-206)
+flScroll.Position          = UDim2.new(0,10,0,160)
+flScroll.BackgroundColor3  = Color3.fromRGB(14,14,22)
+flScroll.BorderSizePixel   = 0
+flScroll.ScrollBarThickness = 6
+flScroll.ZIndex            = 23
+flScroll.Parent            = tabFLPanel
+Instance.new("UICorner", flScroll).CornerRadius = UDim.new(0,6)
+
+local flList = Instance.new("UIListLayout")
+flList.SortOrder = Enum.SortOrder.LayoutOrder
+flList.Padding   = UDim.new(0,4)
+flList.Parent    = flScroll
+
+-- Boton Resetear Todos los Tiempos (abajo del scroll)
+local flResetAllBtn = Instance.new("TextButton")
+flResetAllBtn.Size             = UDim2.new(1,-20,0,36)
+flResetAllBtn.Position         = UDim2.new(0,10,1,-46)
+flResetAllBtn.BackgroundColor3 = Color3.fromRGB(30,160,210)
+flResetAllBtn.Text             = "Resetear todos los tiempos"
+flResetAllBtn.TextColor3       = Color3.fromRGB(255,255,255)
+flResetAllBtn.Font             = Enum.Font.GothamBold
+flResetAllBtn.TextSize         = 13
+flResetAllBtn.BorderSizePixel  = 0
+flResetAllBtn.ZIndex           = 24
+flResetAllBtn.Parent           = tabFLPanel
+Instance.new("UICorner", flResetAllBtn).CornerRadius = UDim.new(0,8)
+
+qualyStartBtn.MouseButton1Click:Connect(function()
+    local text = qualyDurationBox.Text
+    if QP.on then
+        for i = 1, 3 do
+            local d = qpParse(qpDur[i].Text)
+            if not d or d <= 0 then
+                qualyCountdownLabel.Text = "Dur. Q" .. i .. " invalida"
+                qualyCountdownLabel.TextColor3 = Color3.fromRGB(255,100,100)
+                return
+            end
+            QP.dur[i] = d
+        end
+        for i = 1, 2 do
+            QP.cut[i] = math.max(0, math.floor(tonumber(qpCut[i].Text) or 0))
+        end
+        text = tostring(QP.dur[1])
+        QP.phase = 1
+    else
+        QP.phase = 0
+    end
+    QP.elim = {}
+    local mins, secs = text:match("^(%d+):(%d+)$")
+    local totalSeconds
+    if mins and secs then
+        totalSeconds = tonumber(mins) * 60 + tonumber(secs)
+    else
+        totalSeconds = tonumber(text)
+    end
+    if not totalSeconds or totalSeconds <= 0 then
+        qualyCountdownLabel.Text      = "Formato invalido"
+        qualyCountdownLabel.TextColor3 = Color3.fromRGB(255,100,100)
+        return
+    end
+
+    qualyActive  = true
+    qualyEndTime = tick() + totalSeconds
+    qualyEndShared = qualyEndTime
+    if qualyLapHook then qualyLapHook(nil, "reset") end
+    if qualyUiHook then qualyUiHook(nil, "reset") end
+
+    for _, plr in ipairs(getAllPlayers()) do
+        local uid = plr.UserId
+        playerLapTimes[uid] = nil
+        playerInTiming[uid] = nil
+        playerFLState[uid]  = "outside"
+    end
+    updateFastLapsPanel()
+    logEvent("QUALY: sesion iniciada (" .. totalSeconds .. "s)")
+    sendDiscordEvent(":stopwatch: **QUALY** - Sesion de " .. totalSeconds .. " segundos iniciada")
+end)
+
+updateQualyCountdown = function()
+    if not qualyActive then
+        qualyCountdownLabel.Text       = "Detenida"
+        qualyCountdownLabel.TextColor3 = Color3.fromRGB(200,200,200)
+        return
+    end
+    local remaining = math.max(0, math.floor((qualyEndTime or 0) - tick()))
+    if remaining <= 0 and QP.on and QP.phase >= 1 and QP.phase < 3 then
+        -- fin de Q1 o Q2: eliminar a los ultimos y pasar a la siguiente fase
+        local ph = QP.phase
+        local alive = {}
+        for _, plr in ipairs(getAllPlayers()) do
+            if not QP.elim[plr.UserId] then alive[#alive+1] = plr end
+        end
+        table.sort(alive, function(a, b)
+            local ta, tb = playerLapTimes[a.UserId], playerLapTimes[b.UserId]
+            if not ta and not tb then return a.UserId < b.UserId end
+            if not ta then return false end
+            if not tb then return true end
+            return ta < tb
+        end)
+        local keep = math.max(1, #alive - (QP.cut[ph] or 0))
+        local names = {}
+        for i = keep + 1, #alive do
+            QP.elim[alive[i].UserId] = ph
+            names[#names+1] = dn(alive[i])
+        end
+        QP.phase = ph + 1
+        qualyEndTime   = tick() + QP.dur[QP.phase]
+        qualyEndShared = qualyEndTime
+        for _, plr in ipairs(alive) do
+            if not QP.elim[plr.UserId] then
+                playerLapTimes[plr.UserId] = nil
+                playerInTiming[plr.UserId] = nil
+                playerFLState[plr.UserId]  = "outside"
+            end
+        end
+        if qualyLapHook then qualyLapHook(nil, "reset") end
+        if qualyUiHook then qualyUiHook(nil, "reset") end
+        updateFastLapsPanel()
+        local msg = "QUALY: fin de Q" .. ph .. " - eliminados: " .. (#names > 0 and table.concat(names, ", ") or "nadie")
+        logEvent(msg)
+        sendDiscordEvent(":stopwatch: **" .. msg .. "** | Comienza Q" .. QP.phase)
+        return
+    end
+    if remaining <= 0 then
+        qualyActive = false
+        qualyCountdownLabel.Text       = "Finalizada"
+        qualyCountdownLabel.TextColor3 = Color3.fromRGB(255,120,120)
+        logEvent("QUALY: sesion finalizada")
+        sendDiscordEvent(":checkered_flag: **QUALY** - La sesion ha finalizado")
+        if qualyLapHook then qualyLapHook(nil, "session_end") end
+        if qualyUiHook then qualyUiHook(nil, "session_end") end
+        return
+    end
+    local m = math.floor(remaining / 60)
+    local s = remaining % 60
+    qualyCountdownLabel.Text       = (QP.on and QP.phase > 0 and ("Q" .. QP.phase .. " ") or "") .. string.format("%d:%02d", m, s)
+    qualyCountdownLabel.TextColor3 = Color3.fromRGB(255,220,50)
+end
+
+updateFastLapsPanel = function()
+    for _, c in ipairs(flScroll:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    local sorted = getAllPlayers()
+    table.sort(sorted, function(a, b)
+        local ga = QP.elim[a.UserId] and (4 - QP.elim[a.UserId]) or 0
+        local gb = QP.elim[b.UserId] and (4 - QP.elim[b.UserId]) or 0
+        if ga ~= gb then return ga < gb end
+        local ta, tb = playerLapTimes[a.UserId], playerLapTimes[b.UserId]
+        if not ta and not tb then return a.UserId < b.UserId end
+        if not ta then return false end
+        if not tb then return true  end
+        return ta < tb
+    end)
+    for i, plr in ipairs(sorted) do
+        local row = Instance.new("Frame")
+        row.Size             = UDim2.new(1,-10,0,32)
+        row.BackgroundColor3 = (i%2==0) and Color3.fromRGB(20,20,32) or Color3.fromRGB(26,26,40)
+        row.BorderSizePixel  = 0
+        row.LayoutOrder      = i
+        row.ZIndex           = 24
+        row.Parent           = flScroll
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0,5)
+
+        local posL = Instance.new("TextLabel")
+        posL.Size              = UDim2.new(0,24,1,0)
+        posL.BackgroundTransparency = 1
+        posL.Text              = tostring(i)
+        posL.TextColor3        = Color3.fromRGB(220,30,30)
+        posL.Font              = Enum.Font.GothamBold
+        posL.TextSize          = 13
+        posL.ZIndex            = 25
+        posL.Parent            = row
+
+        local nameL = Instance.new("TextLabel")
+        nameL.Size             = UDim2.new(0.38,0,1,0)
+        nameL.Position         = UDim2.new(0,28,0,0)
+        nameL.BackgroundTransparency = 1
+        nameL.Text             = dn(plr)
+        nameL.TextColor3       = Color3.fromRGB(230,230,230)
+        nameL.Font             = Enum.Font.Gotham
+        nameL.TextSize         = 12
+        nameL.TextXAlignment   = Enum.TextXAlignment.Left
+        nameL.ZIndex           = 25
+        nameL.Parent           = row
+
+        local t = playerLapTimes[plr.UserId]
+        local timeL = Instance.new("TextLabel")
+        timeL.Size             = UDim2.new(0.3,0,1,0)
+        timeL.Position         = UDim2.new(0.38,28,0,0)
+        timeL.BackgroundTransparency = 1
+        timeL.Text             = (t and formatTime(t) or "Sin tiempo") .. (QP.elim[plr.UserId] and ("  E-Q" .. QP.elim[plr.UserId]) or "")
+        timeL.TextColor3       = t and Color3.fromRGB(80,220,100) or Color3.fromRGB(130,130,130)
+        timeL.Font             = Enum.Font.GothamBold
+        timeL.TextSize         = 12
+        timeL.ZIndex           = 25
+        timeL.Parent           = row
+
+        -- Boton Reset individual (celeste)
+        local resetBtn = Instance.new("TextButton")
+        resetBtn.Size             = UDim2.new(0,52,0,22)
+        resetBtn.Position         = UDim2.new(1,-56,0.5,-11)
+        resetBtn.BackgroundColor3 = Color3.fromRGB(30,160,210)
+        resetBtn.Text             = "Reset"
+        resetBtn.TextColor3       = Color3.fromRGB(255,255,255)
+        resetBtn.Font             = Enum.Font.GothamBold
+        resetBtn.TextSize         = 11
+        resetBtn.BorderSizePixel  = 0
+        resetBtn.ZIndex           = 26
+        resetBtn.Parent           = row
+        Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0,5)
+
+        local capturedUid  = plr.UserId
+        local capturedName = dn(plr)
+        resetBtn.MouseButton1Click:Connect(function()
+            playerLapTimes[capturedUid]  = nil
+            playerInTiming[capturedUid]  = nil
+            playerFLState[capturedUid]   = "outside"
+            updateFastLapsPanel()
+            -- Notificar a Discord en tiempo real
+            sendDiscordEvent(":arrows_counterclockwise: **" .. capturedName .. "** reseteo su tiempo de qualy")
+        end)
+    end
+    flScroll.CanvasSize = UDim2.new(0,0,0, flList.AbsoluteContentSize.Y + 10)
+end
+
+-- Resetear todos los tiempos
+flResetAllBtn.MouseButton1Click:Connect(function()
+    for _, plr in ipairs(getAllPlayers()) do
+        local uid = plr.UserId
+        playerLapTimes[uid] = nil
+        playerInTiming[uid] = nil
+        playerFLState[uid]  = "outside"
+    end
+    updateFastLapsPanel()
+    sendDiscordEvent(":arrows_counterclockwise: **Todos los tiempos de Qualy han sido reseteados**")
+end)
+end)() -- fin del IIFE de Qualy
+
+-- ============================================================
+-- PESTANA: VELOCIDADES
+-- ============================================================
+local tabVelBtn, tabVelPanel = createTab("Velocidades", 3)
+tabVelBtn.MouseButton1Click:Connect(function() switchTab("Velocidades") end)
+
+local velTitle = Instance.new("TextLabel")
+velTitle.Size              = UDim2.new(1,-20,0,20)
+velTitle.Position          = UDim2.new(0,10,0,6)
+velTitle.BackgroundTransparency = 1
+velTitle.Text              = "Velocidades en tiempo real"
+velTitle.TextColor3        = Color3.fromRGB(100,180,255)
+velTitle.Font              = Enum.Font.GothamBold
+velTitle.TextSize          = 14
+velTitle.TextXAlignment    = Enum.TextXAlignment.Left
+velTitle.ZIndex            = 23
+velTitle.Parent            = tabVelPanel
+
+local velScroll = Instance.new("ScrollingFrame")
+velScroll.Size             = UDim2.new(1,-20,0,128)
+velScroll.Position         = UDim2.new(0,10,0,28)
+velScroll.BackgroundColor3 = Color3.fromRGB(14,14,22)
+velScroll.BorderSizePixel  = 0
+velScroll.ScrollBarThickness = 6
+velScroll.ZIndex           = 23
+velScroll.Parent           = tabVelPanel
+Instance.new("UICorner", velScroll).CornerRadius = UDim.new(0,6)
+
+local velList = Instance.new("UIListLayout")
+velList.SortOrder = Enum.SortOrder.LayoutOrder
+velList.Padding   = UDim.new(0,4)
+velList.Parent    = velScroll
+
+local velRows = {}
+
+local function updateVelocitiesPanel()
+    for _, plr in ipairs(getAllPlayers()) do
+        if not velRows[plr.UserId] then
+            local row = Instance.new("Frame")
+            row.Size             = UDim2.new(1,-10,0,32)
+            row.BackgroundColor3 = Color3.fromRGB(20,20,32)
+            row.BorderSizePixel  = 0
+            row.ZIndex           = 24
+            row.Parent           = velScroll
+            Instance.new("UICorner", row).CornerRadius = UDim.new(0,5)
+
+            local nameL = Instance.new("TextLabel")
+            nameL.Name             = "NameLabel"
+            nameL.Size             = UDim2.new(0.6,0,1,0)
+            nameL.Position         = UDim2.new(0,10,0,0)
+            nameL.BackgroundTransparency = 1
+            nameL.Text             = dn(plr)
+            nameL.TextColor3       = Color3.fromRGB(230,230,230)
+            nameL.Font             = Enum.Font.Gotham
+            nameL.TextSize         = 13
+            nameL.TextXAlignment   = Enum.TextXAlignment.Left
+            nameL.ZIndex           = 25
+            nameL.Parent           = row
+
+            local speedL = Instance.new("TextLabel")
+            speedL.Name            = "SpeedLabel"
+            speedL.Size            = UDim2.new(0.38,0,1,0)
+            speedL.Position        = UDim2.new(0.62,0,0,0)
+            speedL.BackgroundTransparency = 1
+            speedL.Text            = "0 km"
+            speedL.TextColor3      = Color3.fromRGB(80,220,160)
+            speedL.Font            = Enum.Font.GothamBold
+            speedL.TextSize        = 13
+            speedL.ZIndex          = 25
+            speedL.Parent          = row
+
+            velRows[plr.UserId] = row
+        end
+    end
+    velScroll.CanvasSize = UDim2.new(0,0,0, velList.AbsoluteContentSize.Y + 10)
+end
+
+local function updatePlayerSpeed(userId, speed)
+    playerVehicleSpeeds[userId] = speed
+    if velRows[userId] then
+        local sl = velRows[userId]:FindFirstChild("SpeedLabel")
+        if sl then
+            local txt = formatSpeed(speed)
+            if sl.Text ~= txt then sl.Text = txt end
+        end
+    end
+end
+
+-- ============================================================
+-- REGISTROS BOOST
+-- Detecta el uso del boost/nitro nativo de Brookhaven buscando un
+-- valor conocido (BoolValue/NumberValue/IntValue) dentro del asiento
+-- o del modelo del auto, igual que se hace con la velocidad. Cada vez
+-- que el valor pasa de inactivo a activo se cuenta como un uso.
+-- ============================================================
+local boostTitle = Instance.new("TextLabel")
+boostTitle.Size              = UDim2.new(1,-20,0,18)
+boostTitle.Position          = UDim2.new(0,10,0,164)
+boostTitle.BackgroundTransparency = 1
+boostTitle.Text              = "Registros boost"
+boostTitle.TextColor3        = Color3.fromRGB(255,200,80)
+boostTitle.Font              = Enum.Font.GothamBold
+boostTitle.TextSize          = 13
+boostTitle.TextXAlignment    = Enum.TextXAlignment.Left
+boostTitle.ZIndex            = 23
+boostTitle.Parent            = tabVelPanel
+
+local boostScroll = Instance.new("ScrollingFrame")
+boostScroll.Size             = UDim2.new(1,-20,0,110)
+boostScroll.Position         = UDim2.new(0,10,0,184)
+boostScroll.BackgroundColor3 = Color3.fromRGB(14,14,22)
+boostScroll.BorderSizePixel  = 0
+boostScroll.ScrollBarThickness = 6
+boostScroll.ZIndex           = 23
+boostScroll.Parent           = tabVelPanel
+Instance.new("UICorner", boostScroll).CornerRadius = UDim.new(0,6)
+
+local boostList = Instance.new("UIListLayout")
+boostList.SortOrder = Enum.SortOrder.LayoutOrder
+boostList.Padding   = UDim.new(0,4)
+boostList.Parent    = boostScroll
+
+local playerBoostCount = {} -- [userId] = numero de usos
+local playerBoostState = {} -- [userId] = "idle" | "active"
+
+local function updateBoostPanel()
+    for _, c in ipairs(boostScroll:GetChildren()) do
+        if c:IsA("Frame") or c:IsA("TextLabel") then c:Destroy() end
+    end
+
+    local hasAny = false
+    for _ in pairs(playerBoostCount) do hasAny = true break end
+
+    if not hasAny then
+        local emptyL = Instance.new("TextLabel")
+        emptyL.Size             = UDim2.new(1,-10,0,26)
+        emptyL.BackgroundTransparency = 1
+        emptyL.Text             = "Sin usos"
+        emptyL.TextColor3       = Color3.fromRGB(140,140,150)
+        emptyL.Font             = Enum.Font.Gotham
+        emptyL.TextSize         = 13
+        emptyL.TextXAlignment   = Enum.TextXAlignment.Left
+        emptyL.ZIndex           = 24
+        emptyL.LayoutOrder      = 1
+        emptyL.Parent           = boostScroll
+    else
+        -- Ordenar por cantidad de usos (mayor primero)
+        local sorted = {}
+        for uid, count in pairs(playerBoostCount) do
+            table.insert(sorted, { uid = uid, count = count })
+        end
+        table.sort(sorted, function(a, b) return a.count > b.count end)
+
+        for i, entry in ipairs(sorted) do
+            local plr = Players:GetPlayerByUserId(entry.uid)
+            local displayName = plr and dn(plr) or ("UserId " .. entry.uid)
+
+            local row = Instance.new("Frame")
+            row.Size             = UDim2.new(1,-10,0,28)
+            row.BackgroundColor3 = (i%2==0) and Color3.fromRGB(20,20,32) or Color3.fromRGB(26,26,40)
+            row.BorderSizePixel  = 0
+            row.LayoutOrder      = i
+            row.ZIndex           = 24
+            row.Parent           = boostScroll
+            Instance.new("UICorner", row).CornerRadius = UDim.new(0,5)
+
+            local rowL = Instance.new("TextLabel")
+            rowL.Size             = UDim2.new(1,-10,1,0)
+            rowL.Position         = UDim2.new(0,8,0,0)
+            rowL.BackgroundTransparency = 1
+            rowL.Text             = displayName .. ": " .. entry.count .. " boost"
+            rowL.TextColor3       = Color3.fromRGB(230,230,230)
+            rowL.Font             = Enum.Font.Gotham
+            rowL.TextSize         = 12
+            rowL.TextXAlignment   = Enum.TextXAlignment.Left
+            rowL.ZIndex           = 25
+            rowL.Parent           = row
+        end
+    end
+
+    boostScroll.CanvasSize = UDim2.new(0,0,0, boostList.AbsoluteContentSize.Y + 10)
+end
+
+-- Cache del efecto de fuego/particulas del escape encontrado para cada
+-- jugador, para no tener que recorrer todo el modelo del auto cada frame.
+local playerBoostEffectCache = {} -- [userId] = { model = Model, effect = Instance }
+local boostScanAt = {}
+
+-- Busca dentro del modelo un Fire o ParticleEmitter que represente el
+-- fuego/chispas del escape al usar el boost (efecto visual que SI se
+-- replica a todos los clientes, a diferencia de un value interno que
+-- podria ser solo del servidor/cliente que lo usa).
+-- Patron confirmado en Brookhaven: una parte/instancia llamada
+-- "NitrousPoint" que contiene un ParticleEmitter llamado "fire".
+local function findExhaustBoostEffect(model)
+    if not model then return nil end
+
+    -- 1) Coincidencia exacta confirmada: NitrousPoint > fire
+    local nitrousPoint = model:FindFirstChild("NitrousPoint", true)
+    if nitrousPoint then
+        local fireEmitter = nitrousPoint:FindFirstChild("fire")
+            or nitrousPoint:FindFirstChildOfClass("ParticleEmitter")
+            or nitrousPoint:FindFirstChildOfClass("Fire")
+        if fireEmitter and (fireEmitter:IsA("ParticleEmitter") or fireEmitter:IsA("Fire")) then
+            return fireEmitter
+        end
+    end
+
+    -- 2) Respaldo generico por nombre, para otros autos/versiones
+    local bestGeneric = nil
+    for _, desc in ipairs(model:GetDescendants()) do
+        if desc:IsA("Fire") or desc:IsA("ParticleEmitter") then
+            local n = desc.Name:lower()
+            if n:find("boost") or n:find("nitro") or n:find("nos") then
+                return desc
+            end
+            if (n:find("fire") or n:find("flame") or n:find("exhaust") or n:find("backfire"))
+               and not bestGeneric then
+                bestGeneric = desc
+            end
+        end
+    end
+    return bestGeneric
+end
+
+local function getPlayerBoostEffect(player, model)
+    local uid = player.UserId
+    local cached = playerBoostEffectCache[uid]
+    if cached and cached.model == model then
+        if cached.effect and cached.effect.Parent then
+            return cached.effect
+        elseif not cached.effect and tick() - (cached.t or 0) < 4 then
+            return nil -- no hay efecto: no reescanear el modelo cada frame
+        end
+    end
+    local effect = findExhaustBoostEffect(model)
+    playerBoostEffectCache[uid] = { model = model, effect = effect, t = tick() }
+    return effect
+end
+
+-- Busca un indicador de boost/nitro activo dentro del asiento o del
+-- modelo del auto de Brookhaven. Prioriza el patron confirmado
+-- (NitrousPoint.fire, un ParticleEmitter que se activa/desactiva con
+-- el boost); como respaldo revisa nombres de value comunes y busquedas
+-- genericas, por si el nombre exacto varia entre autos/actualizaciones.
+local function isBrookhavenBoostActive(player)
+    local char = player.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not isInVehicleSeat(hum) then return false end
+    local seat = hum.SeatPart
+
+    -- Subir hasta el modelo MAS ALTO (los autos de Brookhaven pueden
+    -- tener sub-modelos anidados; el efecto de nitro puede estar en
+    -- una rama distinta a la del asiento).
+    local current = seat
+    local model = nil
+    while current and current ~= workspace do
+        if current:IsA("Model") then model = current end
+        current = current.Parent
+    end
+
+    -- 1) Patron confirmado: NitrousPoint.fire (ParticleEmitter.Enabled)
+    if model then
+        local effect = getPlayerBoostEffect(player, model)
+        if effect then
+            local ok, enabled = pcall(function() return effect.Enabled end)
+            if ok then return enabled and true or false end
+        end
+    end
+
+    -- 2) Respaldo: values con nombres comunes de boost/nitro
+    local possibleNames = {
+        "Boost", "Boosting", "IsBoosting", "BoostActive", "UsingBoost",
+        "Nitro", "NitroActive", "NOS", "NosActive", "BoostEnabled"
+    }
+
+    local function checkContainer(container)
+        if not container then return nil end
+        for _, nm in ipairs(possibleNames) do
+            local v = container:FindFirstChild(nm)
+            if v then
+                if v:IsA("BoolValue") then
+                    return v.Value
+                elseif v:IsA("NumberValue") or v:IsA("IntValue") then
+                    return v.Value ~= 0
+                end
+            end
+        end
+        return nil
+    end
+
+    local result = checkContainer(seat)
+    if result ~= nil then return result end
+
+    if model then
+        result = checkContainer(model)
+        if result ~= nil then return result end
+
+        for _, nm in ipairs(possibleNames) do
+            local ok, attr = pcall(function() return model:GetAttribute(nm) end)
+            if ok and attr ~= nil then
+                if typeof(attr) == "boolean" then return attr end
+                if typeof(attr) == "number" then return attr ~= 0 end
+            end
+        end
+
+        -- escaneo completo del modelo: como maximo cada 3 s por jugador
+        local uidB = player.UserId
+        if tick() - (boostScanAt[uidB] or 0) < 3 then return false end
+        boostScanAt[uidB] = tick()
+        for _, desc in ipairs(model:GetDescendants()) do
+            local n = desc.Name:lower()
+            if (n:find("boost") or n:find("nitro") or n:find("nos")) then
+                if desc:IsA("BoolValue") then
+                    return desc.Value
+                elseif desc:IsA("NumberValue") or desc:IsA("IntValue") then
+                    return desc.Value ~= 0
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+-- limita un callback de Heartbeat a ~30 veces por segundo (la deteccion de
+-- cuadros usa trayectoria barrida, asi que no pierde cruces)
+local function mkThrottle(interval, scalable)
+    local acc = 0
+    return function(dt)
+        acc = acc + (tonumber(dt) or 0.03)
+        if acc < (scalable and interval * LD.lagMul or interval) then return false end
+        acc = 0
+        return true
+    end
+end
+local speedAccum = 0
+RunService.Heartbeat:Connect(function(dt)
+    if replayPlaying then return end
+    speedAccum = speedAccum + (tonumber(dt) or 0.03)
+    if speedAccum < 0.05 * LD.lagMul then return end -- ~20 veces por segundo
+    speedAccum = 0
+    for _, plr in ipairs(getAllPlayers()) do
+        local char = plr.Character
+        if char then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local uid = plr.UserId
+            if isInVehicleSeat(hum) then
+                local spd = getBrookhavenVehicleSpeed(plr)
+                updatePlayerSpeed(uid, spd)
+
+                -- Registrar velocidad maxima
+                if not maxVehicleSpeeds[uid] or spd > maxVehicleSpeeds[uid] then
+                    maxVehicleSpeeds[uid] = spd
+                end
+
+                -- Alerta de exceso de velocidad
+                local myLimit = playerSpeedLimits[uid] or speedLimit
+                if spd > myLimit then
+                    local lastAlert = speedAlertCooldown[uid] or 0
+                    if tick() - lastAlert > 5 then
+                        speedAlertCooldown[uid] = tick()
+                        showSpeedAlert(dn(plr), spd, myLimit)
+                        sendDiscordEvent(":warning: **EXCESO DE VELOCIDAD** - **" .. dn(plr) .. "** va a **" .. formatSpeed(spd) .. "** (limite: " .. formatSpeed(myLimit) .. ")")
+                        logEvent("EXCESO: " .. dn(plr) .. " a " .. formatSpeed(spd))
+                    end
+                end
+
+                -- Deteccion de boost (flanco de subida: inactivo -> activo)
+                local boostActive = isBrookhavenBoostActive(plr)
+                local prevBoostState = playerBoostState[uid] or "idle"
+                if boostActive and prevBoostState == "idle" then
+                    playerBoostState[uid]  = "active"
+                    playerBoostCount[uid]  = (playerBoostCount[uid] or 0) + 1
+                    updateBoostPanel()
+                    logEvent("BOOST: " .. dn(plr) .. " (" .. playerBoostCount[uid] .. ")")
+                elseif not boostActive and prevBoostState == "active" then
+                    playerBoostState[uid] = "idle"
+                end
+
+                prevSpeeds[uid] = spd
+            else
+                updatePlayerSpeed(uid, 0)
+                prevSpeeds[uid] = 0
+            end
+        end
+    end
+end)
+
+-- ============================================================
+-- PESTANA: ONBOARD
+-- ============================================================
+local tabOnbBtn, tabOnbPanel = createTab("Onboard", 4)
+tabOnbBtn.MouseButton1Click:Connect(function() switchTab("Onboard") end)
+
+local onbTitle = Instance.new("TextLabel")
+onbTitle.Size              = UDim2.new(1,-20,0,30)
+onbTitle.Position          = UDim2.new(0,10,0,6)
+onbTitle.BackgroundTransparency = 1
+onbTitle.Text              = "Selecciona un piloto para espectar"
+onbTitle.TextColor3        = Color3.fromRGB(255,220,50)
+onbTitle.Font              = Enum.Font.GothamBold
+onbTitle.TextSize          = 14
+onbTitle.TextXAlignment    = Enum.TextXAlignment.Left
+onbTitle.ZIndex            = 23
+onbTitle.Parent            = tabOnbPanel
+
+local onbScroll = Instance.new("ScrollingFrame")
+onbScroll.Size             = UDim2.new(1,-20,1,-46)
+onbScroll.Position         = UDim2.new(0,10,0,40)
+onbScroll.BackgroundColor3 = Color3.fromRGB(14,14,22)
+onbScroll.BorderSizePixel  = 0
+onbScroll.ScrollBarThickness = 6
+onbScroll.ZIndex           = 23
+onbScroll.Parent           = tabOnbPanel
+Instance.new("UICorner", onbScroll).CornerRadius = UDim.new(0,6)
+
+local onbList = Instance.new("UIListLayout")
+onbList.SortOrder = Enum.SortOrder.LayoutOrder
+onbList.Padding   = UDim.new(0,4)
+onbList.Parent    = onbScroll
+
+-- ============================================================
+-- ONBOARD HUD
+-- ============================================================
+local OnboardHUD = Instance.new("Frame")
+OnboardHUD.Name                  = "OnboardHUD"
+OnboardHUD.Size                  = UDim2.new(1,0,1,0)
+OnboardHUD.BackgroundTransparency = 1
+OnboardHUD.Visible               = false
+OnboardHUD.ZIndex                = 50
+OnboardHUD.Parent                = ScreenGui
+
+local hudBar = Instance.new("Frame")
+hudBar.Size                  = UDim2.new(1,0,0,54)
+hudBar.Position              = UDim2.new(0,0,1,-54)
+hudBar.BackgroundColor3      = Color3.fromRGB(0,0,0)
+hudBar.BackgroundTransparency = 0.6
+hudBar.BorderSizePixel       = 0
+hudBar.ZIndex                = 51
+hudBar.Parent                = OnboardHUD
+
+local hudLine = Instance.new("Frame")
+hudLine.Size             = UDim2.new(1,0,0,3)
+hudLine.BackgroundColor3 = Color3.fromRGB(220,20,20)
+hudLine.BorderSizePixel  = 0
+hudLine.ZIndex           = 52
+hudLine.Parent           = hudBar
+
+local hudBtnPrev = Instance.new("TextButton")
+hudBtnPrev.Size             = UDim2.new(0,44,0,40)
+hudBtnPrev.Position         = UDim2.new(0,8,0,7)
+hudBtnPrev.BackgroundColor3 = Color3.fromRGB(220,20,20)
+hudBtnPrev.Text             = "<"
+hudBtnPrev.TextColor3       = Color3.fromRGB(255,255,255)
+hudBtnPrev.Font             = Enum.Font.GothamBold
+hudBtnPrev.TextSize         = 22
+hudBtnPrev.BorderSizePixel  = 0
+hudBtnPrev.ZIndex           = 52
+hudBtnPrev.Parent           = hudBar
+Instance.new("UICorner", hudBtnPrev).CornerRadius = UDim.new(0,6)
+
+local hudName = Instance.new("TextLabel")
+hudName.Size               = UDim2.new(1,-120,1,-10)
+hudName.Position           = UDim2.new(0,60,0,5)
+hudName.BackgroundTransparency = 1
+hudName.Text               = ""
+hudName.TextColor3         = Color3.fromRGB(255,255,255)
+hudName.Font               = Enum.Font.GothamBold
+hudName.TextSize           = 20
+hudName.ZIndex             = 52
+hudName.Parent             = hudBar
+
+local hudPos = Instance.new("TextLabel")
+hudPos.Size                = UDim2.new(0,50,1,-10)
+hudPos.Position            = UDim2.new(0.5,-25,0,5)
+hudPos.BackgroundTransparency = 1
+hudPos.Text                = ""
+hudPos.TextColor3          = Color3.fromRGB(255,220,50)
+hudPos.Font                = Enum.Font.GothamBold
+hudPos.TextSize            = 14
+hudPos.ZIndex              = 52
+hudPos.Parent              = hudBar
+
+local ONB_CAM_NAMES = { "CAM 1", "CAM 2", "CAM 3", "CAM 4" }
+local hudCamBtn = Instance.new("TextButton")
+hudCamBtn.Size             = UDim2.new(0,80,0,26)
+hudCamBtn.Position         = UDim2.new(1,-88,0,44)
+hudCamBtn.BackgroundColor3 = Color3.fromRGB(40,110,200)
+hudCamBtn.BackgroundTransparency = 0.3
+hudCamBtn.Text             = ONB_CAM_NAMES[1]
+hudCamBtn.TextColor3       = Color3.fromRGB(255,255,255)
+hudCamBtn.Font             = Enum.Font.GothamBold
+hudCamBtn.TextSize         = 11
+hudCamBtn.BorderSizePixel  = 0
+hudCamBtn.ZIndex           = 52
+hudCamBtn.Parent           = OnboardHUD
+Instance.new("UICorner", hudCamBtn).CornerRadius = UDim.new(0,6)
+hudCamBtn.MouseButton1Click:Connect(function()
+    onbCamMode = onbCamMode % 4 + 1
+    hudCamBtn.Text = ONB_CAM_NAMES[onbCamMode]
+end)
+
+local hudBtnNext = Instance.new("TextButton")
+hudBtnNext.Size             = UDim2.new(0,44,0,40)
+hudBtnNext.Position         = UDim2.new(1,-52,0,7)
+hudBtnNext.BackgroundColor3 = Color3.fromRGB(220,20,20)
+hudBtnNext.Text             = ">"
+hudBtnNext.TextColor3       = Color3.fromRGB(255,255,255)
+hudBtnNext.Font             = Enum.Font.GothamBold
+hudBtnNext.TextSize         = 22
+hudBtnNext.BorderSizePixel  = 0
+hudBtnNext.ZIndex           = 52
+hudBtnNext.Parent           = hudBar
+Instance.new("UICorner", hudBtnNext).CornerRadius = UDim.new(0,6)
+
+local hudExit = Instance.new("TextButton")
+hudExit.Size             = UDim2.new(0,80,0,30)
+hudExit.Position         = UDim2.new(1,-88,0,8)
+hudExit.BackgroundColor3 = Color3.fromRGB(160,20,20)
+hudExit.Text             = "Salir"
+hudExit.TextColor3       = Color3.fromRGB(255,255,255)
+hudExit.Font             = Enum.Font.GothamBold
+hudExit.TextSize         = 13
+hudExit.BorderSizePixel  = 0
+hudExit.ZIndex           = 52
+hudExit.Parent           = OnboardHUD
+Instance.new("UICorner", hudExit).CornerRadius = UDim.new(0,6)
+
+local onbUiHidden = false
+local hudUiBtn = Instance.new("TextButton")
+hudUiBtn.Size             = UDim2.new(0,80,0,26)
+hudUiBtn.Position         = UDim2.new(1,-88,0,76)
+hudUiBtn.BackgroundColor3 = Color3.fromRGB(60,60,72)
+hudUiBtn.BackgroundTransparency = 0.3
+hudUiBtn.Text             = "Ocultar UI"
+hudUiBtn.TextColor3       = Color3.fromRGB(255,255,255)
+hudUiBtn.Font             = Enum.Font.GothamBold
+hudUiBtn.TextSize         = 11
+hudUiBtn.BorderSizePixel  = 0
+hudUiBtn.ZIndex           = 53
+hudUiBtn.Parent           = OnboardHUD
+Instance.new("UICorner", hudUiBtn).CornerRadius = UDim.new(0,6)
+local function setOnbUi(hide)
+    onbUiHidden = hide and true or false
+    hudBar.Visible    = not onbUiHidden
+    hudExit.Visible   = not onbUiHidden
+    hudCamBtn.Visible = not onbUiHidden
+    hudUiBtn.Text = onbUiHidden and "Mostrar UI" or "Ocultar UI"
+    hudUiBtn.BackgroundTransparency = onbUiHidden and 0.65 or 0.3
+    if onbOverlaySetHidden then onbOverlaySetHidden(onbUiHidden) end
+    if onbHideExtras then onbHideExtras(onbUiHidden) end
+end
+hudUiBtn.MouseButton1Click:Connect(function() setOnbUi(not onbUiHidden) end)
+
+
+local hudLabel = Instance.new("TextLabel")
+hudLabel.Size              = UDim2.new(0,120,0,28)
+hudLabel.Position          = UDim2.new(0,8,0,8)
+hudLabel.BackgroundColor3  = Color3.fromRGB(220,20,20)
+hudLabel.BackgroundTransparency = 0
+hudLabel.Text              = "  ONBOARD"
+hudLabel.TextColor3        = Color3.fromRGB(255,255,255)
+hudLabel.Font              = Enum.Font.GothamBold
+hudLabel.TextSize          = 13
+hudLabel.BorderSizePixel   = 0
+hudLabel.ZIndex  
